@@ -31,10 +31,10 @@ Codex Context Hub 将当前会话统计、DeepSeek 余额和更新入口放在 C
 ## 界面
 
 <p align="center">
-  <img src="assets/screenshots/settings.png" width="650" alt="Codex Context Hub settings window">
+  <img src="assets/screenshots/interface-dark.png" width="900" alt="Codex Context Hub 界面（深色主题）">
+  <br>
+  <img src="assets/screenshots/interface-light.png" width="900" alt="Codex Context Hub 界面（浅色主题）">
 </p>
-
-设置窗口会跟随 Codex 的浅色或深色主题。左下角显示当前版本，发现新版本时出现红色 `NEW` 角标；点击版本区域可以查看 Release Notes、下载百分比和更新状态。
 
 ## 下载
 
