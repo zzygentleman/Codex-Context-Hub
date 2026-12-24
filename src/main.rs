@@ -225,6 +225,17 @@ fn apply_startup(enabled:bool)->bool {
     }
 }
 
+fn startup_toggle_checked(button:HWND)->bool {
+    unsafe { GetWindowLongPtrW(button,GWLP_USERDATA)!=0 }
+}
+
+fn set_startup_toggle_checked(button:HWND,checked:bool) {
+    unsafe {
+        SetWindowLongPtrW(button,GWLP_USERDATA,checked as isize);
+        InvalidateRect(button,null_mut(),0);
+    }
+}
+
 fn tray_data(hwnd:HWND)->NOTIFYICONDATAW {
     let mut data:NOTIFYICONDATAW=unsafe{std::mem::zeroed()};
     data.cbSize=std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -441,11 +452,13 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
         WM_CREATE => {
             let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0);
             let s=|value:f64|(value*scale).round() as i32;
-            create_settings_control(hwnd,"BUTTON","登录 Windows 时自动启动",BS_AUTOCHECKBOX as u32|BS_OWNERDRAW as u32|WS_TABSTOP,CHECK_STARTUP_ID,s(28.0),s(88.0),s(384.0),s(44.0));
+            // BS_AUTOCHECKBOX and BS_OWNERDRAW share the same button-type bits, so the control
+            // must remain owner-drawn and keep its checked state explicitly.
+            create_settings_control(hwnd,"BUTTON","登录 Windows 时自动启动",BS_OWNERDRAW as u32|WS_TABSTOP,CHECK_STARTUP_ID,s(28.0),s(88.0),s(384.0),s(44.0));
             create_settings_control(hwnd,"BUTTON","保存",BS_OWNERDRAW as u32|WS_TABSTOP,SAVE_SETTINGS_ID,s(232.0),s(214.0),s(88.0),s(34.0));
             create_settings_control(hwnd,"BUTTON","取消",BS_OWNERDRAW as u32|WS_TABSTOP,CANCEL_SETTINGS_ID,s(328.0),s(214.0),s(88.0),s(34.0));
             create_settings_control(hwnd,"BUTTON","",BS_OWNERDRAW as u32|WS_TABSTOP,VERSION_BUTTON_ID,s(20.0),s(214.0),s(170.0),s(34.0));
-            let handle=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !handle.is_null() { SendMessageW(handle,BM_SETCHECK,if startup_registered(){1}else{0},0); }
+            let handle=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !handle.is_null() { set_startup_toggle_checked(handle,startup_registered()); }
             0
         }
         WM_ERASEBKGND => 1,
@@ -470,7 +483,7 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
                 fill_rect_color(draw.hDC,&draw.rcItem,palette.card);
                 let font=ui_font(scale,14.0,500); let mut label=draw.rcItem; label.left+=(12.0*scale) as i32; label.right-=(78.0*scale) as i32;
                 draw_text_color(draw.hDC,"登录 Windows 时自动启动",&mut label,palette.text,DT_LEFT|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ);
-                let checked=SendMessageW(draw.hwndItem,BM_GETCHECK,0,0)==1; let th=(28.0*scale) as i32; let tr=RECT{left:draw.rcItem.right-(66.0*scale) as i32,top:draw.rcItem.top+(draw.rcItem.bottom-draw.rcItem.top-th)/2,right:draw.rcItem.right-(14.0*scale) as i32,bottom:0}; let tr=RECT{bottom:tr.top+th,..tr};
+                let checked=startup_toggle_checked(draw.hwndItem); let th=(28.0*scale) as i32; let tr=RECT{left:draw.rcItem.right-(66.0*scale) as i32,top:draw.rcItem.top+(draw.rcItem.bottom-draw.rcItem.top-th)/2,right:draw.rcItem.right-(14.0*scale) as i32,bottom:0}; let tr=RECT{bottom:tr.top+th,..tr};
                 rounded_rect(draw.hDC,&tr,(14.0*scale) as i32,if checked{palette.accent}else{palette.border},if checked{palette.accent}else{palette.border});
                 let pad=(4.0*scale) as i32; let diameter=th-pad*2; let knob_left=if checked{tr.right-pad-diameter}else{tr.left+pad}; let knob=RECT{left:knob_left,top:tr.top+pad,right:knob_left+diameter,bottom:tr.top+pad+diameter};
                 let brush=CreateSolidBrush(rgb(255,255,255)); let pen=CreatePen(PS_SOLID,1,rgb(255,255,255)); let ob=SelectObject(draw.hDC,brush); let op=SelectObject(draw.hDC,pen); Ellipse(draw.hDC,knob.left,knob.top,knob.right,knob.bottom); SelectObject(draw.hDC,ob); SelectObject(draw.hDC,op); DeleteObject(brush as HGDIOBJ); DeleteObject(pen as HGDIOBJ);
@@ -491,12 +504,15 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
             let id=(wp&0xFFFF) as i32;
             if id==SAVE_SETTINGS_ID {
                 let check=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !check.is_null() {
-                    let enabled=SendMessageW(check,BM_GETCHECK,0,0)==1;
+                    let enabled=startup_toggle_checked(check);
                     let _=apply_startup(enabled);
                 }
                 DestroyWindow(hwnd);
             } else if id==CANCEL_SETTINGS_ID { DestroyWindow(hwnd); }
             else if id==VERSION_BUTTON_ID { open_update_window(hwnd); }
+            else if id==CHECK_STARTUP_ID {
+                let check=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !check.is_null() { set_startup_toggle_checked(check,!startup_toggle_checked(check)); }
+            }
             0
         }
         WM_APP_UPDATE => {
@@ -1250,6 +1266,28 @@ experimental_bearer_token = "other-token"
         assert_eq!(startup_command(r"C:\Program Files\Codex Context Hub\app.exe"),r#""C:\Program Files\Codex Context Hub\app.exe""#);
         assert_eq!(RUN_VALUE,"CodexContextHub");
         assert!(RUN_KEY.starts_with("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    }
+
+    #[test]
+    fn startup_toggle_changes_its_painted_state_when_clicked() {
+        unsafe {
+            let instance=GetModuleHandleW(null_mut());
+            let class=wide("CodexContextHubSettingsToggleTest");
+            let wc=WNDCLASSW{style:0,lpfnWndProc:Some(settings_proc),cbClsExtra:0,cbWndExtra:0,hInstance:instance,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_BTNFACE+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:class.as_ptr()};
+            assert_ne!(RegisterClassW(&wc),0);
+            let title=wide("Codex Context Hub Settings Toggle Test");
+            let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPED,0,0,438,304,null_mut(),null_mut(),instance,null_mut());
+            assert!(!hwnd.is_null());
+            let toggle=GetDlgItem(hwnd,CHECK_STARTUP_ID);
+            assert!(!toggle.is_null());
+            let before=startup_toggle_checked(toggle);
+            SendMessageW(toggle,BM_CLICK,0,0);
+            assert_eq!(startup_toggle_checked(toggle),!before);
+            SendMessageW(toggle,BM_CLICK,0,0);
+            assert_eq!(startup_toggle_checked(toggle),before);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(),instance);
+        }
     }
 
     #[test]

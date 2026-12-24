@@ -770,6 +770,10 @@ fn substantial_reading_rect(r: &Rect, host: &Rect, scale: f64) -> bool {
     r.width() >= min_w && r.height() >= min_h && r.area() >= min_area
 }
 
+fn is_composer_related_rect(r: &Rect, composer: &Rect, model: &Rect, ui_nested: bool) -> bool {
+    ui_nested || r.contains(composer) || r.contains(model) || composer.contains(r)
+}
+
 fn focus_in_reading_surface(
     uia: &IUIAutomation,
     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
@@ -1201,11 +1205,11 @@ fn full_scan(
                 || reading_token(&cl, &ai)
                 || (t == UIA_EditControlTypeId.0
                     && contains_any(&cl, &["monaco", "cm-editor", "code", "diff"]));
-            if !reading
-                || !substantial_reading_rect(&r, &host_rect, scale)
-                || r.contains(&composer_rect)
-                || r.contains(&model_rect)
-            {
+            if !reading || !substantial_reading_rect(&r, &host_rect, scale) {
+                continue;
+            }
+            let ui_nested = within(uia, &walker, &e, &composer);
+            if is_composer_related_rect(&r, &composer_rect, &model_rect, ui_nested) {
                 continue;
             }
             documents.push((e, r));
@@ -1841,6 +1845,20 @@ mod tests {
         let p = place(&g, 1.5);
         assert!(p.visible);
         assert_eq!(p.y + p.height / 2, g.model.center_y());
+    }
+
+    #[test]
+    fn expanded_composer_editor_is_not_classified_as_a_reading_surface() {
+        let host = r(0, 0, 2560, 1600);
+        let composer = r(700, 900, 1850, 1490);
+        let model = r(1550, 1425, 1770, 1467);
+        let editor = r(740, 940, 1810, 1380);
+        assert!(substantial_reading_rect(&editor, &host, 1.5));
+        assert!(is_composer_related_rect(&editor, &composer, &model, false));
+        assert!(is_composer_related_rect(&editor, &composer, &model, true));
+
+        let preview = r(120, 120, 700, 1450);
+        assert!(!is_composer_related_rect(&preview, &composer, &model, false));
     }
 
     #[test]
