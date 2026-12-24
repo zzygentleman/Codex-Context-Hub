@@ -33,7 +33,7 @@ docs/HANDOVER.md          本交接文档
 
 - 产品名和窗口名：**Codex Context Hub**。
 - Cargo 包名与主程序：`codex-context-hub`。
-- 版本：`1.0.0`。
+- 版本：`1.0.1`。
 - 主窗口类：`CodexContextHub`。
 - 设置窗口类：`CodexContextHubSettings`。
 - 当前离线自启动值：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexContextHub`。
