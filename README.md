@@ -80,8 +80,6 @@ cargo build --release --offline
 - 更新查询只访问公开 GitHub Release，不携带用户凭据；下载后使用 SHA-256 校验。
 - 主题适配只读取输入区少量背景颜色值，不保存屏幕截图。
 
-更详细的架构、验证结果与已知限制见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。
-
 ## 许可
 
 项目代码使用根目录 `LICENSE` 中的 MIT 许可。Material Symbols Data Usage 图标由 Google LLC 提供，使用 Apache License 2.0；详见 `THIRD_PARTY_NOTICES.md` 与 `THIRD_PARTY_LICENSES/Apache-2.0.txt`。
