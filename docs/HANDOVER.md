@@ -34,7 +34,7 @@ docs/HANDOVER.md          本交接文档
 
 - 产品名和窗口名：**Codex Context Hub**。
 - Cargo 包名与主程序：`codex-context-hub`。
-- 版本：`1.1.0`。
+- 版本：`1.1.1`。
 - 主窗口类：`CodexContextHub`。
 - 设置窗口类：`CodexContextHubSettings`。
 - 当前离线自启动值：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexContextHub`。
@@ -61,7 +61,7 @@ docs/HANDOVER.md          本交接文档
 
 - 主窗口创建后调用 `Shell_NotifyIconW` 添加托盘图标；退出时删除。
 - 托盘左键单击或双击打开设置，右键菜单包含“设置…”和“退出”。
-- 设置窗口提供“登录 Windows 时自动启动”复选框与“保存/取消”按钮。
+- 设置窗口提供“登录 Windows 时自动启动”自绘开关与“保存/取消”按钮；开关显式维护选中状态，点击后立即重绘。
 - 保存时使用 `RegSetKeyValueW` 写入当前用户 Run 项，值为带引号的当前可执行文件路径；取消勾选时使用 `RegDeleteKeyValueW` 删除。
 - 应用不会自行勾选或修改启动项；只有用户点击“保存”才写入。
 - 设置窗口使用 GDI 自绘的 Codex 风格浅色/深色配色、圆角卡片、自定义开关和按钮，保留原生 BUTTON 的键盘操作。
@@ -86,6 +86,7 @@ docs/HANDOVER.md          本交接文档
 `Surface` 分离为 `Chat`、`Document`、`Unknown`：
 
 - 选中文件标签、焦点位于阅读容器，或检测到足够大的文档/预览/代码面板时进入 `Document` 并隐藏。
+- 输入框自身及其 UIA 后代始终归入 composer，不会因多行文字撑高编辑区而被识别为文档或预览面板。
 - 输入法候选或临时查询失败保留最多 2.5 秒最后有效位置。
 - 明确识别文档或 composer 真正消失时清除最后位置。
 - 最终候选矩形必须位于窗口和 composer 内，不得与模型选择器、圆环、交互控件或阅读区域相交。
