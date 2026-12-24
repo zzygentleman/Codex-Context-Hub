@@ -1,0 +1,882 @@
+#![windows_subsystem = "windows"]
+
+mod uia;
+
+
+use std::{collections::{HashMap,HashSet}, ffi::{c_char,c_void,CStr}, fs::{self,File}, io::{BufRead,BufReader,Read,Seek,SeekFrom}, path::{Path,PathBuf}, ptr::null_mut, sync::{Arc,Mutex,OnceLock}, thread};
+use windows_sys::Win32::{
+    Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::{GetModuleHandleW,GetModuleFileNameW,GetProcAddress,LoadLibraryW},Registry::{RegDeleteKeyValueW,RegGetValueW,RegSetKeyValueW,HKEY_CURRENT_USER,REG_SZ,RRF_RT_REG_SZ}},
+    UI::{HiDpi::GetDpiForWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
+};
+
+const WM_APP_REFRESH: u32 = WM_APP + 1;
+const WM_APP_PLACE: u32 = WM_APP + 2;
+const WM_APP_TRAY: u32 = WM_APP + 3;
+const TIMER_REFRESH: usize = 1;
+const TRAY_ID: u32 = 1;
+const CMD_SETTINGS: usize = 2001;
+const CMD_EXIT: usize = 2002;
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "CodexContextHub";
+
+#[derive(Default, Clone)]
+struct UsageSnapshot {
+    turns: u64,
+    steps: u64,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl UsageSnapshot {
+    fn total_tokens(&self)->u64 { self.input_tokens.saturating_add(self.output_tokens) }
+}
+
+#[derive(Clone)]
+struct View {
+    usage: UsageSnapshot,
+    balance: String,
+}
+
+impl Default for View {
+    fn default()->Self { Self { usage: UsageSnapshot::default(), balance: "余额 —".into() } }
+}
+
+struct App {
+    view: Arc<Mutex<View>>,
+    placement: Arc<Mutex<uia::Placement>>,
+    last_usage_fetch: Mutex<Option<std::time::Instant>>,
+    last_balance_fetch: Mutex<Option<std::time::Instant>>,
+    settings_hwnd: Mutex<isize>,
+}
+const USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const BALANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct ProviderToml {
+    base_url: String,
+    bearer_token: String,
+    env_key: String,
+}
+
+#[derive(Default)]
+struct CodexConfig {
+    model: String,
+    provider: String,
+    providers: HashMap<String, ProviderToml>,
+}
+
+fn unquote_toml_name(value: &str) -> String {
+    let value=value.trim();
+    if value.len()>=2 && ((value.starts_with('"') && value.ends_with('"')) || (value.starts_with('\'') && value.ends_with('\''))) {
+        return value[1..value.len()-1].to_string();
+    }
+    value.to_string()
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let raw=raw.trim();
+    if raw.starts_with('\'') {
+        return raw[1..].find('\'').map(|end| raw[1..1+end].to_string());
+    }
+    if !raw.starts_with('"') { return None; }
+    let mut out=String::new();
+    let mut escaped=false;
+    for ch in raw[1..].chars() {
+        if escaped { out.push(match ch { 'n'=>'\n', 'r'=>'\r', 't'=>'\t', other=>other }); escaped=false; }
+        else if ch=='\\' { escaped=true; }
+        else if ch=='"' { return Some(out); }
+        else { out.push(ch); }
+    }
+    None
+}
+
+fn parse_codex_config(text: &str) -> CodexConfig {
+    let mut result=CodexConfig::default();
+    let mut section=String::new();
+    for raw in text.lines() {
+        let line=raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        if line.starts_with('[') && line.ends_with(']') {
+            section=line[1..line.len()-1].trim().to_string();
+            continue;
+        }
+        let Some((key,value_raw))=line.split_once('=') else { continue };
+        let key=key.trim();
+        let Some(value)=parse_toml_string(value_raw) else { continue };
+        if section.is_empty() {
+            if key=="model" { result.model=value; }
+            else if key=="model_provider" { result.provider=value; }
+            continue;
+        }
+        let Some(provider_key)=section.strip_prefix("model_providers.") else { continue };
+        let provider=result.providers.entry(unquote_toml_name(provider_key)).or_default();
+        match key {
+            "base_url" => provider.base_url=value,
+            "experimental_bearer_token" => provider.bearer_token=value,
+            "env_key" => provider.env_key=value,
+            _ => {}
+        }
+    }
+    result
+}
+
+fn read_codex_config() -> CodexConfig {
+    let text=fs::read_to_string(codex_home().join("config.toml")).unwrap_or_default();
+    parse_codex_config(&text)
+}
+
+fn credential_from_config(config: &CodexConfig) -> Option<String> {
+    let provider=config.providers.get(&config.provider).or_else(|| {
+        config.providers.iter().find(|(name,p)| name.to_lowercase().contains("deepseek") || p.base_url.to_lowercase().contains("api.deepseek.com")).map(|(_,p)| p)
+    })?;
+    let is_deepseek=config.provider.to_lowercase().contains("deepseek")
+        || provider.base_url.to_lowercase().contains("api.deepseek.com");
+    if !is_deepseek { return None; }
+    let token=if !provider.bearer_token.is_empty() { provider.bearer_token.clone() }
+        else if !provider.env_key.is_empty() { std::env::var(&provider.env_key).unwrap_or_default() }
+        else { String::new() };
+    let token=token.trim();
+    if token.is_empty() || token.contains('\r') || token.contains('\n') { None } else { Some(token.to_string()) }
+}
+
+fn deepseek_credential() -> Option<String> {
+    credential_from_config(&read_codex_config())
+}
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+fn rgb(r:u8,g:u8,b:u8)->u32 {(r as u32)|((g as u32)<<8)|((b as u32)<<16)}
+
+fn app_icon()->HICON { unsafe { LoadIconW(GetModuleHandleW(null_mut()),1usize as *const u16) } }
+
+fn copy_tooltip(dst:&mut [u16],text:&str) {
+    let values:Vec<u16>=text.encode_utf16().take(dst.len().saturating_sub(1)).collect();
+    dst[..values.len()].copy_from_slice(&values);
+    if !dst.is_empty() { dst[values.len()]=0; }
+}
+
+fn current_executable()->String {
+    let mut buffer=[0u16;32768];
+    let len=unsafe { GetModuleFileNameW(null_mut(),buffer.as_mut_ptr(),buffer.len() as u32) } as usize;
+    String::from_utf16_lossy(&buffer[..len.min(buffer.len())])
+}
+
+fn startup_command(path:&str)->String { format!("\"{}\"",path) }
+
+fn startup_registered()->bool {
+    let key=wide(RUN_KEY); let value=wide(RUN_VALUE); let mut data=[0u16;4096]; let mut bytes=(data.len()*2) as u32;
+    let ok=unsafe { RegGetValueW(HKEY_CURRENT_USER,key.as_ptr(),value.as_ptr(),RRF_RT_REG_SZ,null_mut(),data.as_mut_ptr() as *mut c_void,&mut bytes)==0 };
+    if !ok { return false; }
+    let chars=(bytes as usize/2).min(data.len());
+    let stored=String::from_utf16_lossy(&data[..chars]); let stored=stored.trim_end_matches('\0');
+    stored.eq_ignore_ascii_case(&startup_command(&current_executable()))
+}
+
+fn apply_startup(enabled:bool)->bool {
+    let key=wide(RUN_KEY); let value=wide(RUN_VALUE);
+    unsafe {
+        if enabled {
+            let command=wide(&startup_command(&current_executable()));
+            RegSetKeyValueW(HKEY_CURRENT_USER,key.as_ptr(),value.as_ptr(),REG_SZ,command.as_ptr() as *const c_void,(command.len()*2) as u32)==0
+        } else {
+            let result=RegDeleteKeyValueW(HKEY_CURRENT_USER,key.as_ptr(),value.as_ptr());
+            result==0 || result==ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
+fn tray_data(hwnd:HWND)->NOTIFYICONDATAW {
+    let mut data:NOTIFYICONDATAW=unsafe{std::mem::zeroed()};
+    data.cbSize=std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd=hwnd; data.uID=TRAY_ID; data.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP; data.uCallbackMessage=WM_APP_TRAY;
+    data.hIcon=app_icon();
+    copy_tooltip(&mut data.szTip,"Codex Context Hub");
+    data
+}
+
+fn add_tray_icon(hwnd:HWND) { let data=tray_data(hwnd); unsafe { let _=Shell_NotifyIconW(NIM_ADD,&data); } }
+fn remove_tray_icon(hwnd:HWND) { let data=tray_data(hwnd); unsafe { let _=Shell_NotifyIconW(NIM_DELETE,&data); } }
+
+fn show_tray_menu(hwnd:HWND) {
+    unsafe {
+        let menu=CreatePopupMenu();
+        if menu.is_null() { return; }
+        let settings=wide("设置…"); let exit=wide("退出");
+        AppendMenuW(menu,MF_STRING,CMD_SETTINGS,settings.as_ptr());
+        AppendMenuW(menu,MF_SEPARATOR,0,null_mut());
+        AppendMenuW(menu,MF_STRING,CMD_EXIT,exit.as_ptr());
+        let mut point:POINT=std::mem::zeroed(); GetCursorPos(&mut point);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu,TPM_RIGHTBUTTON|TPM_BOTTOMALIGN,point.x,point.y,0,hwnd,null_mut());
+        PostMessageW(hwnd,WM_NULL,0,0);
+        DestroyMenu(menu);
+    }
+}
+
+const CHECK_STARTUP_ID:i32=3001;
+const SAVE_SETTINGS_ID:i32=3002;
+const CANCEL_SETTINGS_ID:i32=3003;
+
+fn create_settings_control(parent:HWND,class:&str,text:&str,style:u32,id:i32,x:i32,y:i32,w:i32,h:i32) {
+    unsafe {
+        let class=wide(class); let text=wide(text); let instance=GetModuleHandleW(null_mut());
+        CreateWindowExW(0,class.as_ptr(),text.as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,id as usize as *mut c_void,instance,null_mut());
+    }
+}
+
+unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    if msg==WM_NCCREATE {
+        let create=&*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize);
+    }
+    match msg {
+        WM_CREATE => {
+            let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0);
+            let s=|value:f64|(value*scale).round() as i32;
+            create_settings_control(hwnd,"STATIC","Codex Context Hub",0,0,s(20.0),s(18.0),s(360.0),s(24.0));
+            create_settings_control(hwnd,"STATIC","状态条与模型选择器旁的基础状态显示。",0,0,s(20.0),s(44.0),s(370.0),s(22.0));
+            create_settings_control(hwnd,"BUTTON","登录 Windows 时自动启动",BS_AUTOCHECKBOX as u32|WS_TABSTOP,CHECK_STARTUP_ID,s(20.0),s(82.0),s(360.0),s(28.0));
+            create_settings_control(hwnd,"STATIC","只写入当前用户的启动项，不需要管理员权限。",0,0,s(20.0),s(114.0),s(370.0),s(22.0));
+            create_settings_control(hwnd,"BUTTON","保存",BS_DEFPUSHBUTTON as u32|WS_TABSTOP,SAVE_SETTINGS_ID,s(200.0),s(158.0),s(90.0),s(30.0));
+            create_settings_control(hwnd,"BUTTON","取消",0|WS_TABSTOP,CANCEL_SETTINGS_ID,s(300.0),s(158.0),s(90.0),s(30.0));
+            let handle=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !handle.is_null() { SendMessageW(handle,BM_SETCHECK,if startup_registered(){1}else{0},0); }
+            0
+        }
+        WM_COMMAND => {
+            let id=(wp&0xFFFF) as i32;
+            if id==SAVE_SETTINGS_ID {
+                let check=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !check.is_null() {
+                    let enabled=SendMessageW(check,BM_GETCHECK,0,0)==1;
+                    let _=apply_startup(enabled);
+                }
+                DestroyWindow(hwnd);
+            } else if id==CANCEL_SETTINGS_ID { DestroyWindow(hwnd); }
+            0
+        }
+        WM_CLOSE => { DestroyWindow(hwnd); 0 }
+        WM_DESTROY => {
+            let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App;
+            if !ptr.is_null() { if let Ok(mut current)=(*ptr).settings_hwnd.lock() { *current=0; } }
+            0
+        }
+        _ => DefWindowProcW(hwnd,msg,wp,lp),
+    }
+}
+
+fn open_settings(main_hwnd:HWND) {
+    unsafe {
+        let app_ptr=GetWindowLongPtrW(main_hwnd,GWLP_USERDATA) as *const App;
+        if app_ptr.is_null() { return; }
+        let app=&*app_ptr;
+        if let Ok(current)=app.settings_hwnd.lock() {
+            if *current!=0 && IsWindow(*current as HWND)!=0 {
+                ShowWindow(*current as HWND,SW_SHOW); SetForegroundWindow(*current as HWND); return;
+            }
+        }
+        let instance=GetModuleHandleW(null_mut()); let class=wide("CodexContextHubSettings");
+        let wc=WNDCLASSW{style:0,lpfnWndProc:Some(settings_proc),cbClsExtra:0,cbWndExtra:0,hInstance:instance,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_BTNFACE+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:class.as_ptr()};
+        RegisterClassW(&wc);
+        let scale=uia::dpi_scale(main_hwnd);
+        let title=wide("Codex Context Hub 设置");
+        let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,(420.0*scale) as i32,(230.0*scale) as i32,null_mut(),null_mut(),instance,app_ptr as *mut c_void);
+        if hwnd.is_null() { return; }
+        if let Ok(mut current)=app.settings_hwnd.lock() { *current=hwnd as isize; }
+        ShowWindow(hwnd,SW_SHOW); UpdateWindow(hwnd); SetForegroundWindow(hwnd);
+    }
+}
+
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".codex")
+    })
+}
+
+struct Winsqlite {
+    module:HMODULE, db:*mut c_void,
+    close:unsafe extern "system" fn(*mut c_void)->i32,
+    prepare:unsafe extern "system" fn(*mut c_void,*const c_char,i32,*mut *mut c_void,*mut *const c_char)->i32,
+    step:unsafe extern "system" fn(*mut c_void)->i32,
+    column_text:unsafe extern "system" fn(*mut c_void,i32)->*const u8,
+    finalize:unsafe extern "system" fn(*mut c_void)->i32,
+}
+
+fn sqlite_symbol<T:Copy>(module:HMODULE,name:&[u8])->Option<T> {
+    let proc=unsafe { GetProcAddress(module,name.as_ptr()) }?;
+    Some(unsafe { std::mem::transmute_copy(&proc) })
+}
+
+impl Winsqlite {
+    fn open(path:&Path)->Option<Self> {
+        unsafe {
+            let library=wide("winsqlite3.dll"); let module=LoadLibraryW(library.as_ptr());
+            if module.is_null() { return None; }
+            let Some(open)=sqlite_symbol::<unsafe extern "system" fn(*const c_char,*mut *mut c_void,i32,*const c_void)->i32>(module,b"sqlite3_open_v2\0") else { FreeLibrary(module); return None };
+            let close=sqlite_symbol::<unsafe extern "system" fn(*mut c_void)->i32>(module,b"sqlite3_close\0");
+            let prepare=sqlite_symbol::<unsafe extern "system" fn(*mut c_void,*const c_char,i32,*mut *mut c_void,*mut *const c_char)->i32>(module,b"sqlite3_prepare_v2\0");
+            let step=sqlite_symbol::<unsafe extern "system" fn(*mut c_void)->i32>(module,b"sqlite3_step\0");
+            let column_text=sqlite_symbol::<unsafe extern "system" fn(*mut c_void,i32)->*const u8>(module,b"sqlite3_column_text\0");
+            let finalize=sqlite_symbol::<unsafe extern "system" fn(*mut c_void)->i32>(module,b"sqlite3_finalize\0");
+            let (Some(close),Some(prepare),Some(step),Some(column_text),Some(finalize))=(close,prepare,step,column_text,finalize) else { FreeLibrary(module); return None };
+            let uri=format!("file:{}?mode=ro",path.to_string_lossy().replace('\\',"/"));
+            let uri_c=uri.bytes().chain(Some(0)).collect::<Vec<u8>>(); let mut db=null_mut();
+            let result=open(uri_c.as_ptr() as *const c_char,&mut db,1|0x40,null_mut());
+            if result!=0 { if !db.is_null(){close(db);} FreeLibrary(module); return None; }
+            Some(Self{module,db,close,prepare,step,column_text,finalize})
+        }
+    }
+
+    fn query_text(&self,sql:&str)->Option<String> {
+        let sql=sql.bytes().chain(Some(0)).collect::<Vec<u8>>(); let mut statement=null_mut();
+        unsafe {
+            if (self.prepare)(self.db,sql.as_ptr() as *const c_char,-1,&mut statement,null_mut())!=0 { return None; }
+            let result=if (self.step)(statement)==100 {
+                let text=(self.column_text)(statement,0);
+                if text.is_null(){None}else{CStr::from_ptr(text as *const c_char).to_str().ok().map(str::to_string)}
+            } else { None };
+            (self.finalize)(statement); result
+        }
+    }
+}
+
+impl Drop for Winsqlite {
+    fn drop(&mut self) { unsafe { (self.close)(self.db); FreeLibrary(self.module); } }
+}
+
+fn parse_active_thread(owner_raw:&str,route_raw:&str)->Option<String> {
+    let owner=serde_json::from_str::<serde_json::Value>(owner_raw).ok()?; let owner=owner.as_str()?;
+    let route=serde_json::from_str::<serde_json::Value>(route_raw).ok()?; let route=route["route"].as_str()?;
+    if owner.is_empty() || !route.starts_with("/local/") { return None; }
+    let id=route.rsplit('/').next()?;
+    (id.len()==36 && id.chars().all(|c|c.is_ascii_hexdigit()||c=='-')).then(||id.to_string())
+}
+
+fn active_thread_id()->Option<String> {
+    let database=Winsqlite::open(&codex_home().join(".codex-global-state.sqlite"))?;
+    let owner_raw=database.query_text("SELECT value FROM settings WHERE scope='global' AND key='electron-renderer-content-owner'")?;
+    let owner=serde_json::from_str::<serde_json::Value>(&owner_raw).ok()?; let owner=owner.as_str()?.replace('\'',"''");
+    let sql=format!("SELECT value FROM settings WHERE scope='electron-owner-atoms:{}' AND key='desktop-last-route-v1'",owner);
+    let route_raw=database.query_text(&sql)?;
+    parse_active_thread(&owner_raw,&route_raw)
+}
+
+fn rollout_files() -> Vec<(std::time::SystemTime,PathBuf)> {
+    fn walk(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(&p, out); }
+            else if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
+                if let Ok(m) = e.metadata().and_then(|m| m.modified()) { out.push((m,p)); }
+            }
+        }
+    }
+    let mut files = Vec::new(); walk(&codex_home().join("sessions"), &mut files);
+    files.sort_by_key(|x| x.0);
+    files
+}
+
+#[derive(Clone)]
+struct RolloutMeta { modified: std::time::SystemTime, path: PathBuf, thread_id: String, parent_id: String }
+
+fn rollout_meta(modified: std::time::SystemTime, path: PathBuf) -> RolloutMeta {
+    let mut thread_id=String::new(); let mut parent_id=String::new();
+    if let Ok(file)=fs::File::open(&path) {
+        let mut first=String::new();
+        if BufReader::new(file).read_line(&mut first).is_ok() {
+            if let Ok(v)=serde_json::from_str::<serde_json::Value>(&first) {
+                let payload=&v["payload"];
+                thread_id=payload["id"].as_str().or_else(||payload["session_id"].as_str()).unwrap_or("").to_string();
+                parent_id=payload["parent_thread_id"].as_str().unwrap_or("").to_string();
+            }
+        }
+    }
+    if thread_id.is_empty() {
+        thread_id=path.file_stem().and_then(|s|s.to_str()).and_then(|s|s.rsplit('-').next()).unwrap_or("").to_string();
+    }
+    RolloutMeta { modified, path, thread_id, parent_id }
+}
+
+fn rollout_metas()->Vec<RolloutMeta> {
+    static INDEX:OnceLock<Mutex<HashMap<PathBuf,(std::time::SystemTime,RolloutMeta)>>>=OnceLock::new();
+    let mut cache=INDEX.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap(); let mut result=Vec::new();
+    for (modified,path) in rollout_files() {
+        if let Some((known,meta))=cache.get(&path) { if *known==modified { result.push(meta.clone()); continue; } }
+        let meta=rollout_meta(modified,path.clone()); cache.insert(path, (modified,meta.clone())); result.push(meta);
+    }
+    result
+}
+
+fn current_rollouts() -> Vec<PathBuf> {
+    let metas=rollout_metas();
+    let active=active_thread_id();
+    let root=active.as_ref().and_then(|id|metas.iter().find(|m|m.thread_id.eq_ignore_ascii_case(id)))
+        .or_else(||metas.iter().filter(|m|m.parent_id.is_empty()).max_by_key(|m|m.modified))
+        .or_else(||metas.iter().max_by_key(|m|m.modified));
+    let Some(root)=root else { return Vec::new() };
+    let mut result=vec![root.path.clone()];
+    let mut seen=HashSet::new(); seen.insert(root.thread_id.clone());
+    let mut index=0usize;
+    while index<result.len() {
+        let parent=if index==0 {root.thread_id.clone()} else {
+            metas.iter().find(|m|m.path==result[index]).map(|m|m.thread_id.clone()).unwrap_or_default()
+        };
+        for meta in &metas {
+            if meta.parent_id==parent && seen.insert(meta.thread_id.clone()) { result.push(meta.path.clone()); }
+        }
+        index+=1;
+    }
+    result
+}
+
+fn read_model_hint() -> String {
+    if let Some(path) = current_rollouts().into_iter().next() {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines().rev() {
+                if !line.contains("\"type\":\"turn_context\"") { continue; }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(m) = v["payload"]["model"].as_str() { return m.to_string(); }
+                }
+            }
+        }
+    }
+    read_codex_config().model
+}
+
+fn number(value: &serde_json::Value)->u64 {
+    value.as_u64().or_else(||value.as_i64().map(|n|n.max(0) as u64)).or_else(||value.as_str().and_then(|s|s.parse::<u64>().ok())).unwrap_or(0)
+}
+
+fn token_usage(value: &serde_json::Value)->Option<(u64,u64,u64)> {
+    if !value.get("input_tokens").is_some() || !value.get("output_tokens").is_some() { return None; }
+    let input=number(&value["input_tokens"]); let cached=number(&value["cached_input_tokens"]).min(input); let output=number(&value["output_tokens"]);
+    Some((input,cached,output))
+}
+
+fn is_tool_call(value: &str)->bool {
+    matches!(value,"function_call"|"custom_tool_call"|"local_shell_call"|"web_search_call"|"mcp_tool_call"|"computer_use_call"|"tool_search_call")
+}
+
+#[derive(Default)]
+struct RolloutCache {
+    offset:u64, responses:HashSet<String>, tools:HashSet<String>, turns:HashSet<String>,
+    input:u64, cached:u64, output:u64, used_record:bool,
+    fallback_total:Option<(u64,u64,u64)>, fallback_last:Option<(u64,u64,u64)>,
+}
+
+impl RolloutCache {
+    fn reset(&mut self) { *self=Self::default(); }
+
+    fn update(&mut self,path:&Path) {
+        let Ok(mut file)=File::open(path) else { return };
+        let Ok(length)=file.metadata().map(|m|m.len()) else { return };
+        if length<self.offset { self.reset(); }
+        if length==self.offset { return; }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() { return; }
+        let mut bytes=Vec::new(); if file.read_to_end(&mut bytes).is_err() { return; }
+        let mut consumed=0usize;
+        while let Some(end)=bytes[consumed..].iter().position(|b|*b==b'\n') {
+            let line=&bytes[consumed..consumed+end]; self.apply_line(line); consumed+=end+1;
+        }
+        self.offset=self.offset.saturating_add(consumed as u64);
+    }
+
+    fn contains(line:&[u8],needle:&[u8])->bool { line.windows(needle.len()).any(|part|part==needle) }
+
+    fn apply_line(&mut self,line:&[u8]) {
+        if !Self::contains(line,b"token_usage_record") && !Self::contains(line,b"token_count") && !Self::contains(line,b"task_started") && !Self::contains(line,b"response_item") { return; }
+        let Ok(v)=serde_json::from_slice::<serde_json::Value>(line) else { return };
+        let event_type=v["type"].as_str().unwrap_or(""); let payload=&v["payload"];
+        if event_type=="event_msg" {
+            let sub=payload["type"].as_str().unwrap_or("");
+            if sub=="task_started" {
+                let id=payload["turn_id"].as_str().or_else(||payload["root_turn_id"].as_str()).unwrap_or("");
+                if !id.is_empty() { self.turns.insert(id.to_string()); }
+            } else if sub=="token_count" {
+                self.fallback_total=token_usage(&payload["info"]["total_token_usage"]);
+                self.fallback_last=token_usage(&payload["info"]["last_token_usage"]);
+            }
+        } else if event_type=="token_usage_record" {
+            let id=payload["response_id"].as_str().unwrap_or("");
+            if !id.is_empty() && !self.responses.insert(id.to_string()) { return; }
+            if let Some((i,c,o))=token_usage(&payload["usage"]) { self.input=self.input.saturating_add(i); self.cached=self.cached.saturating_add(c); self.output=self.output.saturating_add(o); self.used_record=true; }
+        } else if event_type=="response_item" {
+            let kind=payload["type"].as_str().unwrap_or("");
+            if is_tool_call(kind) {
+                let id=payload["call_id"].as_str().or_else(||payload["id"].as_str()).unwrap_or(kind);
+                self.tools.insert(id.to_string());
+            }
+        }
+    }
+
+    fn usage(&self)->(u64,u64,u64) {
+        if self.used_record { (self.input,self.cached,self.output) } else { self.fallback_total.or(self.fallback_last).unwrap_or((0,0,0)) }
+    }
+}
+
+fn rollout_cache()->&'static Mutex<HashMap<PathBuf,RolloutCache>> {
+    static CACHE:OnceLock<Mutex<HashMap<PathBuf,RolloutCache>>>=OnceLock::new();
+    CACHE.get_or_init(||Mutex::new(HashMap::new()))
+}
+
+fn read_usage() -> UsageSnapshot {
+    let paths=current_rollouts(); let mut cache=rollout_cache().lock().unwrap(); let mut total=UsageSnapshot::default();
+    for (index,path) in paths.iter().enumerate() {
+        let entry=cache.entry(path.clone()).or_default(); entry.update(path); let (input,cached,output)=entry.usage();
+        total.input_tokens=total.input_tokens.saturating_add(input); total.cached_input_tokens=total.cached_input_tokens.saturating_add(cached); total.output_tokens=total.output_tokens.saturating_add(output);
+        total.steps=total.steps.saturating_add(entry.tools.len() as u64); if index==0 { total.turns=entry.turns.len() as u64; }
+    }
+    total
+}
+
+extern "system" {
+    fn WinHttpOpen(pszAgent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void;
+    fn WinHttpOpenRequest(connect: *mut c_void, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpSetTimeouts(session: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+    fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, len: u32, optional: *mut c_void, optional_len: u32, total: u32, context: usize) -> i32;
+    fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+    fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, len: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+}
+
+fn http_get(url: &str, token: Option<&str>) -> Option<String> {
+    let https = url.strip_prefix("https://")?;
+    let (host, path) = match https.split_once('/') { Some((h,p)) => (h, format!("/{}",p)), None => (https,"/".into()) };
+    unsafe {
+        let agent=wide("CodexContextHub/1.0.0"); let w_host=wide(host); let verb=wide("GET"); let w_path=wide(&path);
+        // WINHTTP_FLAG_SECURE_DEFAULTS enables the system TLS defaults. The request itself must
+        // additionally carry WINHTTP_FLAG_SECURE (0x00800000) when WinHttpConnect uses port 443.
+        let ses=WinHttpOpen(agent.as_ptr(),0,null_mut(),null_mut(),0x30000000); if ses.is_null(){return None}
+        let _=WinHttpSetTimeouts(ses,5000,5000,10000,15000);
+        let con=WinHttpConnect(ses,w_host.as_ptr(),443,0); if con.is_null(){WinHttpCloseHandle(ses);return None}
+        let req=WinHttpOpenRequest(con,verb.as_ptr(),w_path.as_ptr(),null_mut(),null_mut(),null_mut(),0x00800000); if req.is_null(){WinHttpCloseHandle(con);WinHttpCloseHandle(ses);return None}
+        let mut headers=String::from("Accept: application/json\r\n"); if let Some(t)=token { headers.push_str(&format!("Authorization: Bearer {}\r\n",t)); }
+        let wh=wide(&headers); let hp=if headers.is_empty(){null_mut()}else{wh.as_ptr() as *mut u16};
+        let ok=WinHttpSendRequest(req,hp,if headers.is_empty(){0}else{u32::MAX},null_mut(),0,0,0)!=0 && WinHttpReceiveResponse(req,null_mut())!=0;
+        let mut out=Vec::new(); if ok { loop { let mut buf=[0u8;4096]; let mut n=0u32; if WinHttpReadData(req,buf.as_mut_ptr() as *mut c_void,4096,&mut n)==0 || n==0 {break} out.extend_from_slice(&buf[..n as usize]); } }
+        WinHttpCloseHandle(req);WinHttpCloseHandle(con);WinHttpCloseHandle(ses); if ok {Some(String::from_utf8_lossy(&out).into_owned())} else {None}
+    }
+}
+
+fn balance_from_json(body: &str) -> Option<String> {
+    let value=serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let info=value["balance_infos"].as_array()?.iter()
+        .find(|item| item["currency"]=="CNY")
+        .or_else(|| value["balance_infos"].as_array()?.first())?;
+    let total=info["total_balance"].as_str().map(str::to_string)
+        .or_else(|| info["total_balance"].as_f64().map(|n| format!("{:.2}",n)))?;
+    let currency=info["currency"].as_str().unwrap_or("");
+    let symbol=match currency { "CNY"=>"¥", "USD"=>"$", _=>"" };
+    Some(if symbol.is_empty() { format!("余额 {} {}",currency,total) } else { format!("余额 {}{}",symbol,total) })
+}
+
+fn fetch_deepseek_balance() -> Result<String, &'static str> {
+    let token=deepseek_credential().ok_or("credential")?;
+    let body=http_get("https://api.deepseek.com/user/balance",Some(&token)).ok_or("network")?;
+    balance_from_json(&body).map(Ok).unwrap_or(Err("parse"))
+}
+
+fn deepseek_balance() -> String {
+    fetch_deepseek_balance().unwrap_or_else(|_|"余额 —".into())
+}
+
+fn compact_number(value:u64)->String {
+    if value>=1_000_000_000 { format!("{:.1}B",value as f64/1_000_000_000.0) }
+    else if value>=1_000_000 { format!("{:.1}M",value as f64/1_000_000.0) }
+    else if value>=1_000 { format!("{:.1}K",value as f64/1_000.0) }
+    else { value.to_string() }
+}
+
+fn view_candidates(view: &View)->[String;3] {
+    let u=&view.usage;
+    let cache=if u.input_tokens>0 { format!("缓存{}%",((u.cached_input_tokens as f64*100.0/u.input_tokens as f64).round()) as u64) } else { "缓存 —".into() };
+    let full=format!("{}轮{}步 · {} tok · {} · {}",u.turns,u.steps,compact_number(u.total_tokens()),cache,view.balance);
+    let medium=format!("{} tok · {} · {}",compact_number(u.total_tokens()),cache,view.balance);
+    let minimal=format!("{} · {}",cache,view.balance);
+    [full,medium,minimal]
+}
+
+fn choose_view_text(hdc:HDC,available:i32,view:&View)->String {
+    let candidates=view_candidates(view);
+    for candidate in &candidates {
+        let text=wide(candidate); let mut measure:RECT=RECT{left:0,top:0,right:0,bottom:0};
+        unsafe { DrawTextW(hdc,text.as_ptr(),-1,&mut measure,DT_CALCRECT|DT_SINGLELINE); }
+        if measure.right<=available { return candidate.clone(); }
+    }
+    candidates[2].clone()
+}
+
+unsafe fn select_ui_font(hdc:HDC)->(HGDIOBJ,HFONT) {
+    let previous=SelectObject(hdc,GetStockObject(DEFAULT_GUI_FONT));
+    let mut metrics:TEXTMETRICW=std::mem::zeroed();
+    GetTextMetricsW(hdc,&mut metrics);
+    let height=(metrics.tmHeight as i32).max(9);
+    let face=wide("Segoe UI");
+    let font=CreateFontW(-height,0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,(DEFAULT_PITCH|FF_DONTCARE) as u32,face.as_ptr());
+    if !font.is_null() { SelectObject(hdc,font); }
+    (previous,font)
+}
+
+unsafe fn release_ui_font(hdc:HDC,previous:HGDIOBJ,font:HFONT) {
+    SelectObject(hdc,previous);
+    if !font.is_null() { DeleteObject(font as HGDIOBJ); }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps:PAINTSTRUCT=std::mem::zeroed(); let hdc=BeginPaint(hwnd,&mut ps);
+            let mut rc:RECT=std::mem::zeroed(); GetClientRect(hwnd,&mut rc);
+            let white=CreateSolidBrush(rgb(255,255,255)); FillRect(hdc,&rc,white); DeleteObject(white as HGDIOBJ);
+            let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
+            let align_right=app.placement.lock().unwrap().align_right;
+            let view=app.view.lock().unwrap();
+            let (previous,font)=select_ui_font(hdc); SetBkMode(hdc,1); SetTextColor(hdc,rgb(102,102,107));
+            let text=choose_view_text(hdc,(rc.right-rc.left-24).max(1),&view); let wt=wide(&text);
+            let flags=(if align_right {DT_RIGHT}else{DT_LEFT})|DT_VCENTER|DT_SINGLELINE;
+            let mut r=rc; r.left+=12;r.right-=12; DrawTextW(hdc,wt.as_ptr(),-1,&mut r,flags); release_ui_font(hdc,previous,font); EndPaint(hwnd,&ps); 0
+        }
+        WM_TIMER => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
+            let usage_due={ let mut last=app.last_usage_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=USAGE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
+            let balance_due={ let mut last=app.last_balance_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=BALANCE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
+            let hwnd_value=hwnd as isize;
+            if usage_due { let view=app.view.clone(); thread::spawn(move||{let usage=read_usage(); view.lock().unwrap().usage=usage; PostMessageW(hwnd_value as HWND,WM_APP_REFRESH,0,0);}); }
+            if balance_due { let view=app.view.clone(); thread::spawn(move||{let balance=deepseek_balance(); view.lock().unwrap().balance=balance; PostMessageW(hwnd_value as HWND,WM_APP_REFRESH,0,0);}); }
+            0 }
+        WM_APP_REFRESH => { InvalidateRect(hwnd,null_mut(),1); 0 }
+        WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),1); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
+        WM_APP_TRAY => {
+            match lp as u32 {
+                WM_LBUTTONUP|WM_LBUTTONDBLCLK => open_settings(hwnd),
+                WM_RBUTTONUP|WM_CONTEXTMENU => show_tray_menu(hwnd),
+                _=>{}
+            }
+            0
+        }
+        WM_COMMAND => {
+            match (wp&0xFFFF) as usize {
+                CMD_SETTINGS=>open_settings(hwnd),
+                CMD_EXIT=>{ DestroyWindow(hwnd); },
+                _=>{}
+            }
+            0
+        }
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
+            if let Ok(current)=app.settings_hwnd.lock() { if *current!=0 && IsWindow(*current as HWND)!=0 { PostMessageW(*current as HWND,WM_CLOSE,0,0); } }
+            PostQuitMessage(0); 0
+        }
+        _ => DefWindowProcW(hwnd,msg,wp,lp),
+    }
+}
+
+fn write_balance_check(path: &str) {
+    let result=match fetch_deepseek_balance() { Ok(_)=>"status=ok\n", Err("credential")=>"status=credential-unavailable\n", Err("network")=>"status=network-failed\n", _=>"status=response-invalid\n" };
+    let _=fs::write(path,format!("balance-check={}\n",result.trim()));
+}
+
+fn write_usage_check(path: &str) {
+    let u=read_usage();
+    let _=fs::write(path,format!("turns={}\nsteps={}\ntotal_tokens={}\ninput_tokens={}\ncached_input_tokens={}\noutput_tokens={}\n",u.turns,u.steps,u.total_tokens(),u.input_tokens,u.cached_input_tokens,u.output_tokens));
+}
+
+fn write_active_thread_check(path:&str) {
+    let active=active_thread_id(); let rollouts=current_rollouts();
+    let found=active.as_ref().map(|id|rollouts.first().and_then(|p|p.file_stem()).and_then(|s|s.to_str()).map(|s|s.ends_with(id)).unwrap_or(false)).unwrap_or(false);
+    let _=fs::write(path,format!("active_route={}\nroot_found={}\n",if active.is_some(){"yes"}else{"no"},if found{"yes"}else{"no"}));
+}
+
+fn write_layout_check(path: &str) {
+    let view=View{usage:read_usage(),balance:"余额 ¥9999.99".into()};
+    unsafe {
+        let hdc=GetDC(null_mut());
+        if hdc.is_null() { let _=fs::write(path,"layout=unavailable\n"); return; }
+        let (previous,font)=select_ui_font(hdc);
+        let scale=GetDeviceCaps(hdc,LOGPIXELSX as i32) as f64/96.0;
+        let available=((uia::MAX_WIDTH_DIP*scale).round() as i32-24).max(1);
+        let candidates=view_candidates(&view); let mut widths=Vec::new(); let mut selected=2usize;
+        for (index,candidate) in candidates.iter().enumerate() {
+            let text=wide(candidate); let mut measure:RECT=RECT{left:0,top:0,right:0,bottom:0};
+            DrawTextW(hdc,text.as_ptr(),-1,&mut measure,DT_CALCRECT|DT_SINGLELINE); widths.push(measure.right);
+            if selected==2 && measure.right<=available { selected=index; }
+        }
+        release_ui_font(hdc,previous,font); ReleaseDC(null_mut(),hdc);
+        let name=match selected {0=>"full",1=>"medium",_=>"minimal"};
+        let _=fs::write(path,format!("layout={}\navailable={}\nfull_width={}\nmedium_width={}\nminimal_width={}\n",name,available,widths[0],widths[1],widths[2]));
+    }
+}
+
+fn main() {
+    uia::init_dpi_awareness();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--probe") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "probe.txt".into());
+        let hint = args.get(3).cloned().unwrap_or_else(read_model_hint);
+        uia::write_probe(&path, hint);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--diagnose-uia") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "uia-diagnostic.txt".into());
+        let hint = args.get(3).cloned().unwrap_or_else(read_model_hint);
+        uia::write_diagnostic(&path, hint);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--balance-check") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "balance-check.txt".into());
+        write_balance_check(&path);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--usage-check") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "usage-check.txt".into());
+        write_usage_check(&path);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--active-thread-check") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "active-thread-check.txt".into());
+        write_active_thread_check(&path);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--layout-check") {
+        let path = args.get(2).cloned().unwrap_or_else(|| "layout-check.txt".into());
+        write_layout_check(&path);
+        return;
+    }
+    unsafe {
+        let cls=wide("CodexContextHub");
+        // Replace a previously running instance started from a different file name.
+        let old=FindWindowW(cls.as_ptr(),null_mut());
+        if !old.is_null() {
+            PostMessageW(old,WM_CLOSE,0,0);
+            for _ in 0..20 {
+                if FindWindowW(cls.as_ptr(),null_mut()).is_null() { break; }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0)}); let placement=app.placement.clone(); let app_ptr=Box::into_raw(app);
+        let hinst=GetModuleHandleW(null_mut());
+        let wc=WNDCLASSW{style:0,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:hinst,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:cls.as_ptr()};
+        RegisterClassW(&wc);
+        let title=wide("Codex Context Hub");
+        let hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST,cls.as_ptr(),title.as_ptr(),WS_POPUP,100,100,480,34,null_mut(),null_mut(),hinst,app_ptr as *mut c_void);
+        // WS_EX_LAYERED windows stay invisible until an explicit layered-window attribute is set.
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,app_ptr as isize); SetTimer(hwnd,TIMER_REFRESH,1000,None); add_tray_icon(hwnd);
+        let wake_hwnd=hwnd as isize;
+        let model_hint=read_model_hint();
+        uia::run(placement, move || { PostMessageW(wake_hwnd as HWND,WM_APP_PLACE,0,0); }, model_hint);
+        // The UIA worker owns every query and only posts a placement when it actually changes.
+        ShowWindow(hwnd,SW_HIDE);
+        let mut msg:MSG=std::mem::zeroed(); while GetMessageW(&mut msg,null_mut(),0,0)>0 {TranslateMessage(&msg);DispatchMessageW(&msg);} drop(Box::from_raw(app_ptr));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_uses_current_deepseek_provider_only() {
+        let config=parse_codex_config(r#"
+model = "deepseek-flash"
+model_provider = "custom"
+
+[model_providers.other]
+base_url = "https://example.invalid"
+experimental_bearer_token = "wrong-token"
+
+[model_providers.custom]
+base_url = "https://api.deepseek.com"
+experimental_bearer_token = "synthetic-token"
+"#);
+        assert_eq!(config.model, "deepseek-flash");
+        assert_eq!(credential_from_config(&config).as_deref(), Some("synthetic-token"));
+    }
+
+    #[test]
+    fn non_deepseek_provider_does_not_reuse_another_token() {
+        let config=parse_codex_config(r#"
+model = "gpt-test"
+model_provider = "openai"
+
+[model_providers.openai]
+base_url = "https://api.openai.com/v1"
+experimental_bearer_token = "synthetic-token"
+
+[model_providers.deepseek]
+base_url = "https://api.deepseek.com"
+experimental_bearer_token = "other-token"
+"#);
+        assert!(credential_from_config(&config).is_none());
+    }
+
+    #[test]
+    fn balance_formats_official_currency_without_estimating() {
+        let body=r#"{"balance_infos":[{"currency":"CNY","total_balance":"98.76"},{"currency":"USD","total_balance":"3.00"}]}"#;
+        assert_eq!(balance_from_json(body).as_deref(), Some("余额 ¥98.76"));
+        let usd=r#"{"balance_infos":[{"currency":"USD","total_balance":3.5}]}"#;
+        assert_eq!(balance_from_json(usd).as_deref(), Some("余额 $3.50"));
+        assert!(balance_from_json("{\"balance_infos\":[]}").is_none());
+    }
+
+    fn temp_rollout(name: &str, body: &str)->PathBuf {
+        let path=std::env::temp_dir().join(format!("codex-context-hub-{}-{}.jsonl",name,std::process::id()));
+        fs::write(&path,body).unwrap(); path
+    }
+
+    #[test]
+    fn rollout_stats_count_turns_steps_and_deduplicated_usage() {
+        let path=temp_rollout("stats",concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-1\"}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"r1\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":50,\"output_tokens\":20}}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"r1\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":50,\"output_tokens\":20}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-2\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"call-1\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"call-2\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"call-1\"}}\n"
+        ));
+        let mut cache=RolloutCache::default(); cache.update(&path); let _=fs::remove_file(path); let (input,cached,output)=cache.usage();
+        assert_eq!((cache.turns.len(),cache.tools.len(),input,cached,output,input+output),(2,2,100,50,20,120));
+    }
+
+    #[test]
+    fn token_count_snapshot_is_used_when_records_are_absent() {
+        let path=temp_rollout("fallback","{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":30,\"cached_input_tokens\":10,\"output_tokens\":5}}}}\n");
+        let mut cache=RolloutCache::default(); cache.update(&path); let _=fs::remove_file(path); let (input,cached,output)=cache.usage();
+        assert_eq!((cache.turns.len(),cache.tools.len(),input,cached,output),(0,0,30,10,5));
+    }
+
+    #[test]
+    fn rollout_cache_reads_only_appended_lines() {
+        let path=temp_rollout("incremental","{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"r1\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":5,\"output_tokens\":2}}}\n");
+        let mut cache=RolloutCache::default(); cache.update(&path); assert_eq!(cache.usage(),(10,5,2));
+        let mut file=fs::OpenOptions::new().append(true).open(&path).unwrap(); use std::io::Write; writeln!(file,"{{\"type\":\"token_usage_record\",\"payload\":{{\"response_id\":\"r2\",\"usage\":{{\"input_tokens\":20,\"cached_input_tokens\":10,\"output_tokens\":3}}}}}}").unwrap();
+        cache.update(&path); let _=fs::remove_file(path); assert_eq!(cache.usage(),(30,15,5));
+    }
+
+    #[test]
+    fn view_layout_preserves_full_metrics_when_it_fits_and_minimizes_to_cache_balance() {
+        let view=View{usage:UsageSnapshot{turns:21,steps:365,input_tokens:20_000_000,cached_input_tokens:19_400_000,output_tokens:6_500_000},balance:"余额 ¥98.76".into()};
+        let candidates=view_candidates(&view);
+        assert!(candidates[0].contains("21轮365步"));
+        assert!(candidates[0].contains("26.5M tok"));
+        assert!(candidates[0].contains("缓存97%"));
+        assert_eq!(candidates[2],"缓存97% · 余额 ¥98.76");
+    }
+
+    #[test]
+    fn startup_command_quotes_the_current_executable() {
+        assert_eq!(startup_command(r"C:\Program Files\Codex Context Hub\app.exe"),r#""C:\Program Files\Codex Context Hub\app.exe""#);
+        assert_eq!(RUN_VALUE,"CodexContextHub");
+        assert!(RUN_KEY.starts_with("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    }
+
+    #[test]
+    fn active_route_uses_the_current_owner_scope() {
+        let owner="\"signed-out\"";
+        let route=r#"{"route":"/local/01a2a5d3-eec1-7ed2-a4f6-cfae78b92fc9","row":{"sidebarThreadLocationId":"chats"}}"#;
+        assert_eq!(parse_active_thread(owner,route).as_deref(),Some("01a2a5d3-eec1-7ed2-a4f6-cfae78b92fc9"));
+        assert!(parse_active_thread(owner,r#"{"route":"/settings/general"}"#).is_none());
+        assert!(parse_active_thread(owner,r#"{"route":"/local/not-a-thread"}"#).is_none());
+    }
+}
