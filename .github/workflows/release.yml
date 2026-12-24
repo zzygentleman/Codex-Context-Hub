@@ -54,6 +54,7 @@ jobs:
           Copy-Item -LiteralPath README.md,LICENSE,THIRD_PARTY_NOTICES.md -Destination $portable
           Copy-Item -LiteralPath THIRD_PARTY_LICENSES -Destination $portable -Recurse
           Compress-Archive -Path "$portable\*" -DestinationPath (Join-Path $dist $zipName) -CompressionLevel Optimal
+          Remove-Item -LiteralPath $portable -Recurse -Force
           $hashes = foreach ($file in $exeName, $zipName) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $dist $file) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $file"
@@ -88,7 +89,9 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           gh release create "${GITHUB_REF_NAME}" \
-            dist/* \
+            "dist/CodexContextHub-v${version}.exe" \
+            "dist/CodexContextHub-v${version}-win-x64.zip" \
+            "dist/CodexContextHub-v${version}-sha256.txt" \
             --title "${version}" \
             --notes-file "release-notes/v${version}.md" \
             --latest
