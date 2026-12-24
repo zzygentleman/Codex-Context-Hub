@@ -4,9 +4,9 @@ mod uia;
 mod update;
 
 
-use std::{collections::{HashMap,HashSet}, ffi::{c_char,c_void,CStr}, fs::{self,File}, io::{BufRead,BufReader,Read,Seek,SeekFrom}, path::{Path,PathBuf}, ptr::null_mut, sync::{Arc,Mutex,OnceLock}, thread};
+use std::{collections::{HashMap,HashSet}, ffi::{c_char,c_void,CStr}, fs::{self,File}, io::{BufRead,BufReader,Read,Seek,SeekFrom,Write}, os::windows::process::CommandExt, path::{Path,PathBuf}, process::Command, ptr::null_mut, sync::{atomic::{AtomicBool,Ordering},Arc,Mutex,OnceLock}, thread};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::{GetModuleHandleW,GetModuleFileNameW,GetProcAddress,LoadLibraryW},Registry::{RegDeleteKeyValueW,RegGetValueW,RegSetKeyValueW,HKEY_CURRENT_USER,REG_SZ,RRF_RT_REG_SZ}},
+    Foundation::*, Graphics::Gdi::*, Storage::FileSystem::{MoveFileExW,ReplaceFileW,MOVEFILE_REPLACE_EXISTING,MOVEFILE_WRITE_THROUGH,REPLACEFILE_WRITE_THROUGH}, System::{LibraryLoader::{GetModuleHandleW,GetModuleFileNameW,GetProcAddress,LoadLibraryW},Registry::{RegDeleteKeyValueW,RegGetValueW,RegSetKeyValueW,HKEY_CURRENT_USER,REG_SZ,RRF_RT_REG_SZ},Threading::{OpenProcess,WaitForSingleObject,PROCESS_QUERY_LIMITED_INFORMATION,PROCESS_SYNCHRONIZE}},
     UI::{Controls::{DRAWITEMSTRUCT,ODS_DISABLED,ODS_FOCUS},HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::EnableWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
 };
 
@@ -60,6 +60,7 @@ struct App {
     appearance: Mutex<Appearance>,
     update_state: Arc<Mutex<update::UpdateState>>,
     update_hwnd: Mutex<isize>,
+    update_cancel: Arc<AtomicBool>,
 }
 const USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const BALANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -328,16 +329,14 @@ fn refresh_update_window(hwnd:HWND,app:&App) {
         let state=update_window_state(app); let palette=ui_palette(*app.appearance.lock().unwrap());
         let notes=GetDlgItem(hwnd,UPDATE_NOTES_ID); if !notes.is_null() {
             let text=match &state {
-                update::UpdateState::Available(release)=>update::format_release_notes(&release.notes),
-                update::UpdateState::UpToDate{current,latest}=>format!("当前版本：v{}\r\nGitHub 最新版本：v{}\r\n\r\n已是最新版本。",current,latest),
-                update::UpdateState::Failed{message,release:Some(release)}=>format!("{}\r\n\r\n{}",message,update::format_release_notes(&release.notes)),
-                update::UpdateState::Failed{message,release:None}=>message.clone(),
-                update::UpdateState::Checking|update::UpdateState::Idle=>"正在检查 GitHub 最新版本…".into(),
-                update::UpdateState::Downloading{version,..}=>format!("正在下载 v{} 更新…",version),
-                update::UpdateState::Verifying{version}=>format!("正在校验 v{} 更新文件…",version),
-                update::UpdateState::Ready{version}=>format!("v{} 已准备完成。",version),
+                update::UpdateState::Available(release)=>Some(update::format_release_notes(&release.notes)),
+                update::UpdateState::UpToDate{current,latest}=>Some(format!("当前版本：v{}\r\nGitHub 最新版本：v{}\r\n\r\n已是最新版本。",current,latest)),
+                update::UpdateState::Failed{message,release:Some(release)}=>Some(format!("{}\r\n\r\n{}",message,update::format_release_notes(&release.notes))),
+                update::UpdateState::Failed{message,release:None}=>Some(message.clone()),
+                update::UpdateState::Checking|update::UpdateState::Idle=>Some("正在检查 GitHub 最新版本…".into()),
+                update::UpdateState::Downloading{..}|update::UpdateState::Verifying{..}|update::UpdateState::Ready{..}=>None,
             };
-            let text=wide(&text); SetWindowTextW(notes,text.as_ptr());
+            if let Some(text)=text { let text=wide(&text); SetWindowTextW(notes,text.as_ptr()); }
             SendMessageW(notes,0x0443,0,palette.card as isize);
             let mut format=CharFormatW{size:std::mem::size_of::<CharFormatW>() as u32,mask:0x40000000,effects:0,height:0,offset:0,color:palette.text,charset:0,pitch:0,face:[0;32]};
             SendMessageW(notes,0x0444,4,&mut format as *mut CharFormatW as isize);
@@ -403,15 +402,20 @@ unsafe extern "system" fn update_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
             }
             WM_COMMAND => {
                 let id=(wp&0xFFFF) as i32;
-                if id==UPDATE_CLOSE_ID { DestroyWindow(hwnd); }
+                if id==UPDATE_CLOSE_ID { if matches!(update_window_state(app),update::UpdateState::Downloading{..}){app.update_cancel.store(true,Ordering::SeqCst); *app.update_state.lock().unwrap()=update::UpdateState::Failed{message:"下载已取消".into(),release:None};} DestroyWindow(hwnd); }
                 else if id==UPDATE_PRIMARY_ID {
                     let state=update_window_state(app);
-                    if matches!(state,update::UpdateState::Failed{release:None,..}) { request_update_check(app.update_state.clone(),GetParent(hwnd) as isize); }
+                    match state {
+                        update::UpdateState::Available(release) if release.installable()=>start_update_download(app,release,hwnd as isize),
+                        update::UpdateState::Failed{release:Some(release),..} if release.installable()=>start_update_download(app,release,hwnd as isize),
+                        update::UpdateState::Failed{release:None,..}=>request_update_check(app.update_state.clone(),hwnd as isize),
+                        _=>{}
+                    }
                 }
                 0
             }
             WM_APP_UPDATE => { refresh_update_window(hwnd,app); 0 }
-            WM_CLOSE => { DestroyWindow(hwnd); 0 }
+            WM_CLOSE => { if matches!(update_window_state(app),update::UpdateState::Downloading{..}){app.update_cancel.store(true,Ordering::SeqCst); *app.update_state.lock().unwrap()=update::UpdateState::Failed{message:"下载已取消".into(),release:None};} DestroyWindow(hwnd); 0 }
             WM_DESTROY => { if let Ok(mut current)=app.update_hwnd.lock() { *current=0; } 0 }
             _ => DefWindowProcW(hwnd,msg,wp,lp),
         }
@@ -780,6 +784,8 @@ extern "system" {
     fn WinHttpConnect(session: *mut c_void, server: *const u16, port: u16, reserved: u32) -> *mut c_void;
     fn WinHttpOpenRequest(connect: *mut c_void, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> *mut c_void;
     fn WinHttpSetTimeouts(session: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+    fn WinHttpSetOption(internet:*const c_void,option:u32,buffer:*const c_void,length:u32)->i32;
+    fn WinHttpQueryHeaders(request:*mut c_void,info:u32,name:*const u16,buffer:*mut c_void,length:*mut u32,index:*mut u32)->i32;
     fn WinHttpSendRequest(request: *mut c_void, headers: *const u16, len: u32, optional: *mut c_void, optional_len: u32, total: u32, context: usize) -> i32;
     fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
     fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, len: u32, read: *mut u32) -> i32;
@@ -803,6 +809,124 @@ pub(crate) fn http_get(url: &str, token: Option<&str>) -> Option<String> {
         let mut out=Vec::new(); if ok { loop { let mut buf=[0u8;4096]; let mut n=0u32; if WinHttpReadData(req,buf.as_mut_ptr() as *mut c_void,4096,&mut n)==0 || n==0 {break} out.extend_from_slice(&buf[..n as usize]); } }
         WinHttpCloseHandle(req);WinHttpCloseHandle(con);WinHttpCloseHandle(ses); if ok {Some(String::from_utf8_lossy(&out).into_owned())} else {None}
     }
+}
+
+fn update_cache_dir()->PathBuf {
+    let base=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir()); base.join("CodexContextHub").join("updates")
+}
+
+fn update_error_file()->PathBuf { update_cache_dir().join("update-error.txt") }
+
+fn consume_update_error()->Option<String> {
+    let path=update_error_file(); let message=fs::read_to_string(&path).ok().map(|text|text.trim().to_string()).filter(|text|!text.is_empty()); let _=fs::remove_file(path); message
+}
+
+fn https_target(url:&str)->Result<(String,String),String> {
+    let https=url.strip_prefix("https://").ok_or("更新地址不是 HTTPS")?; let (host,path)=match https.split_once('/') {Some((h,p))=>(h,format!("/{}",p)),None=>(https,"/".into())};
+    let host=host.to_ascii_lowercase(); if host!="api.github.com"&&host!="github.com"&&!host.ends_with(".githubusercontent.com"){return Err("更新重定向到了非 GitHub 地址".into());} Ok((host,path))
+}
+
+fn http_download_once(url:&str,destination:&Path,total:u64,cancel:&AtomicBool,progress:&mut dyn FnMut(u64,u64))->Result<Option<String>,String> {
+    let (host,path)=https_target(url)?;
+    unsafe {
+        let agent=wide(&format!("CodexContextHub/{}",current_version())); let w_host=wide(&host); let verb=wide("GET"); let w_path=wide(&path);
+        let session=WinHttpOpen(agent.as_ptr(),0,null_mut(),null_mut(),0x30000000); if session.is_null(){return Err("无法初始化更新下载".into());}
+        let _=WinHttpSetTimeouts(session,5000,10000,15000,30000); let connect=WinHttpConnect(session,w_host.as_ptr(),443,0); if connect.is_null(){WinHttpCloseHandle(session);return Err("无法连接更新服务器".into());}
+        let request=WinHttpOpenRequest(connect,verb.as_ptr(),w_path.as_ptr(),null_mut(),null_mut(),null_mut(),0x00800000); if request.is_null(){WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return Err("无法创建更新下载请求".into());}
+        let policy:u32=0; let _=WinHttpSetOption(request as *const c_void,88,&policy as *const u32 as *const c_void,4);
+        let headers=wide("Accept: application/octet-stream\r\n"); let ok=WinHttpSendRequest(request,headers.as_ptr(),u32::MAX,null_mut(),0,0,0)!=0 && WinHttpReceiveResponse(request,null_mut())!=0;
+        if !ok { WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return Err("更新下载请求失败".into()); }
+        let mut status=0u32; let mut status_len=4u32; let _=WinHttpQueryHeaders(request,19|0x20000000,null_mut(),&mut status as *mut u32 as *mut c_void,&mut status_len,null_mut());
+        if matches!(status,301|302|303|307|308) { let mut buffer=[0u16;2048]; let mut length=(buffer.len()*2) as u32; let received=WinHttpQueryHeaders(request,33,null_mut(),buffer.as_mut_ptr() as *mut c_void,&mut length,null_mut())!=0; WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session); if !received{return Err("GitHub 下载重定向缺少地址".into());} let chars=((length as usize)/2).min(buffer.len()); let location=String::from_utf16_lossy(&buffer[..chars]).trim_end_matches('\0').to_string(); let resolved=if location.starts_with("https://"){location}else if location.starts_with('/') {format!("https://{host}{location}")}else{return Err("无法解析 GitHub 下载重定向".into());}; return Ok(Some(resolved)); }
+        if status!=200 { WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session);return Err(match status{404=>"更新文件不存在（404）".into(),429=>"更新下载被限流（429）".into(),_=>format!("更新下载失败（HTTP {}）",status)}); }
+        let mut file=File::create(destination).map_err(|_|"无法创建更新临时文件".to_string())?; let mut received=0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) { drop(file); let _=fs::remove_file(destination); WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session); return Err("下载已取消".into()); }
+            let mut buffer=[0u8;16384]; let mut read=0u32; let success=WinHttpReadData(request,buffer.as_mut_ptr() as *mut c_void,buffer.len() as u32,&mut read)!=0;
+            if !success { drop(file); let _=fs::remove_file(destination); WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session); return Err("更新下载中断".into()); }
+            if read==0 { break; }
+            file.write_all(&buffer[..read as usize]).map_err(|_|"写入更新临时文件失败".to_string())?; received+=read as u64; progress(received,total.max(received));
+        }
+        WinHttpCloseHandle(request);WinHttpCloseHandle(connect);WinHttpCloseHandle(session); Ok(None)
+    }
+}
+
+fn http_download_file(url:&str,destination:&Path,total:u64,cancel:&AtomicBool,progress:&mut dyn FnMut(u64,u64))->Result<(),String> {
+    let mut current=url.to_string(); for _ in 0..=5 { if let Some(next)=http_download_once(&current,destination,total,cancel,progress)?{current=next;continue;} return Ok(()); } Err("GitHub 下载重定向次数过多".into())
+}
+
+fn update_percent(received:u64,total:u64)->u8 {
+    if total==0{0}else{((received.saturating_mul(100)/total).min(100)) as u8}
+}
+
+fn notify_update(hwnd:isize){unsafe{PostMessageW(hwnd as HWND,WM_APP_UPDATE,0,0);}}
+
+fn perform_update_download(release:update::ReleaseInfo,state:Arc<Mutex<update::UpdateState>>,cancel:Arc<AtomicBool>,notify_hwnd:isize,target_exe:PathBuf)->Result<(),String> {
+    let exe=release.exe.as_ref().ok_or("Release 缺少 EXE 更新附件")?; let checksum=release.checksum.as_ref().ok_or("Release 缺少 SHA-256 校验文件")?;
+    if !update::valid_asset_url(&exe.api_url)||!update::valid_asset_url(&checksum.api_url){return Err("更新附件地址不属于官方仓库".into());}
+    fs::create_dir_all(update_cache_dir()).map_err(|_|"无法创建更新缓存目录".to_string())?;
+    let part=update_cache_dir().join(format!("CodexContextHub-v{}.exe.part",release.version)); let final_path=update_cache_dir().join(format!("CodexContextHub-v{}.exe",release.version)); let _=fs::remove_file(&part);
+    *state.lock().unwrap()=update::UpdateState::Downloading{version:release.version.clone(),received:0,total:exe.size,percent:0}; notify_update(notify_hwnd);
+    http_download_file(&exe.api_url,&part,exe.size,&cancel,&mut|received,total|{let next=update::UpdateState::Downloading{version:release.version.clone(),received,total,percent:update_percent(received,total)}; let changed={let mut current=state.lock().unwrap(); let changed=*current!=next; *current=next; changed}; if changed{notify_update(notify_hwnd);}})?;
+    *state.lock().unwrap()=update::UpdateState::Verifying{version:release.version.clone()}; notify_update(notify_hwnd);
+    let metadata=fs::metadata(&part).map_err(|_|"下载文件不存在".to_string())?; if exe.size>0&&metadata.len()!=exe.size {return Err(format!("更新文件大小不匹配（{} / {}）",metadata.len(),exe.size));}
+    let checksum_part=update_cache_dir().join("checksum.part"); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut|_,_|{})?; let checksum_text=fs::read_to_string(&checksum_part).map_err(|_|"无法读取 SHA-256 校验文件".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&checksum_text,&exe.name).ok_or("校验文件中没有当前 EXE")?; let actual=update::sha256_file(&part)?;
+    if actual!=expected{let _=fs::remove_file(&part);return Err("更新文件 SHA-256 校验失败".into());}
+    let _=fs::remove_file(&final_path); fs::rename(&part,&final_path).map_err(|_|"无法保存已验证的更新文件".to_string())?;
+    launch_update_helper(&final_path,&target_exe)
+}
+
+fn start_update_download(app:&App,release:update::ReleaseInfo,notify_hwnd:isize) {
+    if !release.installable()||app.update_cancel.swap(false,Ordering::SeqCst){return;}
+    let state=app.update_state.clone(); let cancel=app.update_cancel.clone(); let target=PathBuf::from(current_executable());
+    thread::spawn(move||{
+        match perform_update_download(release.clone(),state.clone(),cancel.clone(),notify_hwnd,target) {
+            Ok(())=>{*state.lock().unwrap()=update::UpdateState::Ready{version:release.version}; notify_update(notify_hwnd); let main=main_window_handle(); if !main.is_null(){unsafe{PostMessageW(main,WM_CLOSE,0,0);}}},
+            Err(message)=>{if !cancel.load(Ordering::Relaxed){*state.lock().unwrap()=update::UpdateState::Failed{message,release:Some(release)};} notify_update(notify_hwnd);}
+        }
+    });
+}
+
+fn launch_update_helper(staged:&Path,target:&Path)->Result<(),String> {
+    let helper=std::env::temp_dir().join(format!("CodexContextHub-updater-{}.exe",std::process::id())); let current=PathBuf::from(current_executable());
+    fs::copy(&current,&helper).map_err(|_|"无法复制临时更新助手".to_string())?;
+    let mut command=Command::new(&helper); command.arg("--apply-update").arg(std::process::id().to_string()).arg(staged).arg(target); command.creation_flags(0x08000000);
+    if command.spawn().is_err(){let _=fs::remove_file(&helper);return Err("无法启动更新助手".into());} Ok(())
+}
+
+fn main_window_handle()->HWND { let class=wide("CodexContextHub"); let title=wide("Codex Context Hub"); unsafe{FindWindowW(class.as_ptr(),title.as_ptr())} }
+
+fn wait_for_process_exit(pid:u32,timeout_ms:u32)->bool {
+    let started=std::time::Instant::now();
+    loop {
+        unsafe {
+            let handle=OpenProcess(PROCESS_SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+            if !handle.is_null(){let wait=WaitForSingleObject(handle,timeout_ms);CloseHandle(handle);return wait==0;}
+        }
+        if started.elapsed().as_millis()>=timeout_ms as u128{return false;} thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn replace_file_atomically(staged:&Path,target:&Path)->Result<(),String> {
+    let temp_name=format!(".{}.update-{}",target.file_name().and_then(|name|name.to_str()).unwrap_or("CodexContextHub.exe"),std::process::id()); let temp_target=target.with_file_name(temp_name);
+    fs::copy(staged,&temp_target).map_err(|_|"无法复制新版本文件".to_string())?; let replacement=wide(&temp_target.to_string_lossy()); let replaced=wide(&target.to_string_lossy()); let ok=unsafe{if target.exists(){ReplaceFileW(replaced.as_ptr(),replacement.as_ptr(),null_mut(),REPLACEFILE_WRITE_THROUGH,null_mut(),null_mut())!=0}else{MoveFileExW(replacement.as_ptr(),replaced.as_ptr(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0}};
+    if !ok{let _=fs::remove_file(&temp_target); return Err("无法覆盖当前应用文件，可能没有写入权限或文件正在被占用".into());} let _=fs::remove_file(&temp_target); Ok(())
+}
+
+fn run_update_helper(args:&[String])->i32 {
+    let Some(pid)=args.get(2).and_then(|value|value.parse::<u32>().ok()) else{return 2}; let Some(staged)=args.get(3).map(PathBuf::from) else{return 2}; let Some(target)=args.get(4).map(PathBuf::from) else{return 2};
+    if !wait_for_process_exit(pid,30_000) { return 3; }
+    let replaced=replace_file_atomically(&staged,&target);
+    if replaced.is_ok(){let _=fs::remove_file(&staged); if let Err(error)=Command::new(&target).spawn(){let _=fs::write(update_error_file(),format!("新版本启动失败：{}",error)); return 4;} 0} else {let message=replaced.err().unwrap_or_else(||"更新失败".into()); let _=fs::write(update_error_file(),message); let _=Command::new(&target).spawn(); 1}
+}
+
+fn cleanup_update_residue() {
+    thread::spawn(||{thread::sleep(std::time::Duration::from_secs(2)); if let Ok(entries)=fs::read_dir(std::env::temp_dir()){for entry in entries.flatten(){if entry.file_name().to_string_lossy().starts_with("CodexContextHub-updater-"){let _=fs::remove_file(entry.path());}}} if let Ok(entries)=fs::read_dir(update_cache_dir()){for entry in entries.flatten(){if entry.file_name().to_string_lossy().ends_with(".part"){let _=fs::remove_file(entry.path());}}}});
+}
+
+fn write_update_asset_check(path:&str) {
+    let result=(||->Result<(),String>{let release=update::latest_release_info()?; let exe=release.exe.as_ref().ok_or("missing exe")?; let checksum=release.checksum.as_ref().ok_or("missing checksum")?; if !update::valid_asset_url(&exe.api_url)||!update::valid_asset_url(&checksum.api_url){return Err("invalid asset url".into());} fs::create_dir_all(update_cache_dir()).map_err(|_|"cache mkdir".to_string())?; let part=update_cache_dir().join("diagnostic-update.exe.part"); let cancel=AtomicBool::new(false); http_download_file(&exe.api_url,&part,exe.size,&cancel,&mut |_,_|{})?; let metadata=fs::metadata(&part).map_err(|_|"metadata".to_string())?; if exe.size>0&&metadata.len()!=exe.size{return Err("size mismatch".into());} let checksum_part=update_cache_dir().join("diagnostic-checksum.part"); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut |_,_|{})?; let text=fs::read_to_string(&checksum_part).map_err(|_|"checksum read".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&text,&exe.name).ok_or("checksum parse")?; let actual=update::sha256_file(&part)?; let _=fs::remove_file(&part); if actual!=expected{return Err("checksum mismatch".into());} Ok(())})();
+    let status=result.map(|_|"download=ok\nchecksum=ok\n".to_string()).unwrap_or_else(|message|format!("status=failed\nreason={}\n",message)); let _=fs::write(path,status);
 }
 
 fn balance_from_json(body: &str) -> Option<String> {
@@ -961,6 +1085,7 @@ fn write_layout_check(path: &str) {
 fn main() {
     uia::init_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str)==Some("--apply-update") { std::process::exit(run_update_helper(&args)); }
     if args.get(1).map(String::as_str) == Some("--probe") {
         let path = args.get(2).cloned().unwrap_or_else(|| "probe.txt".into());
         let hint = args.get(3).cloned().unwrap_or_else(read_model_hint);
@@ -983,6 +1108,9 @@ fn main() {
         write_usage_check(&path);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--update-asset-check") {
+        let path=args.get(2).cloned().unwrap_or_else(||"update-asset-check.txt".into()); write_update_asset_check(&path); return;
+    }
     if args.get(1).map(String::as_str) == Some("--active-thread-check") {
         let path = args.get(2).cloned().unwrap_or_else(|| "active-thread-check.txt".into());
         write_active_thread_check(&path);
@@ -993,6 +1121,7 @@ fn main() {
         write_layout_check(&path);
         return;
     }
+    cleanup_update_residue();
     unsafe {
         let cls=wide("CodexContextHub");
         // Replace a previously running instance started from a different file name.
@@ -1004,7 +1133,7 @@ fn main() {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0),appearance:Mutex::new(Appearance::default()),update_state:Arc::new(Mutex::new(update::UpdateState::Idle)),update_hwnd:Mutex::new(0)}); let placement=app.placement.clone(); let update_state=app.update_state.clone(); let app_ptr=Box::into_raw(app);
+        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0),appearance:Mutex::new(Appearance::default()),update_state:Arc::new(Mutex::new(update::UpdateState::Idle)),update_hwnd:Mutex::new(0),update_cancel:Arc::new(AtomicBool::new(false))}); let placement=app.placement.clone(); let update_state=app.update_state.clone(); let app_ptr=Box::into_raw(app);
         let hinst=GetModuleHandleW(null_mut());
         let wc=WNDCLASSW{style:0,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:hinst,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:cls.as_ptr()};
         RegisterClassW(&wc);
@@ -1013,7 +1142,7 @@ fn main() {
         // WS_EX_LAYERED windows stay invisible until an explicit layered-window attribute is set.
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,app_ptr as isize); SetTimer(hwnd,TIMER_REFRESH,1000,None); add_tray_icon(hwnd);
-        request_update_check(update_state,hwnd as isize);
+        if let Some(message)=consume_update_error(){*update_state.lock().unwrap()=update::UpdateState::Failed{message,release:None};} else {request_update_check(update_state,hwnd as isize);}
         let wake_hwnd=hwnd as isize;
         let model_hint=read_model_hint();
         uia::run(placement, move || { PostMessageW(wake_hwnd as HWND,WM_APP_PLACE,0,0); }, model_hint);
@@ -1139,5 +1268,22 @@ experimental_bearer_token = "other-token"
         assert!(parse_active_thread(owner,r#"{"route":"/settings/general"}"#).is_none());
         assert!(parse_active_thread(owner,r#"{"route":"/local/not-a-thread"}"#).is_none());
     }
+
+    #[test]
+    fn progress_is_clamped_to_zero_through_one_hundred() {
+        assert_eq!(update_percent(0,0),0);
+        assert_eq!(update_percent(0,100),0);
+        assert_eq!(update_percent(50,100),50);
+        assert_eq!(update_percent(200,100),100);
+    }
+
+    #[test]
+    fn update_replaces_target_through_same_directory_temp_file() {
+        let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("codex-context-hub-update-test-{}",std::process::id())); let _=fs::remove_dir_all(&dir); fs::create_dir_all(&dir).unwrap();
+        let staged=dir.join("staged.exe"); let target=dir.join("target.exe"); fs::write(&staged,b"new-version").unwrap(); fs::write(&target,b"old-version").unwrap();
+        replace_file_atomically(&staged,&target).unwrap(); assert_eq!(fs::read(&target).unwrap(),b"new-version");
+        let leftovers=fs::read_dir(&dir).unwrap().flatten().filter(|entry|entry.file_name().to_string_lossy().contains(".update-")).count(); assert_eq!(leftovers,0); let _=fs::remove_dir_all(dir);
+    }
 }
+
 
