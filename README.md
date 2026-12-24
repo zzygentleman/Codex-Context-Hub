@@ -12,6 +12,8 @@ Codex Desktop 的状态条扩展，使用 Rust 与 Win32 原生实现。程序�
 - 纯白无边框、工具窗口和不激活置顶，不出现在 Alt+Tab、任务栏或 Win+Tab。
 - 原生托盘图标；左键单击或双击打开设置，右键菜单提供“设置…”和“退出”。
 - 设置窗口提供“登录 Windows 时自动启动”，只写入当前用户的 `CodexContextHub` 启动项，不需要管理员权限。
+- 设置页采用 Codex 风格自绘界面，左下角显示版本号；GitHub 存在新版本时显示红色 `NEW` 角标和更新说明。
+- 更新下载到当前用户目录，使用 Windows CNG 校验 SHA-256 后通过原生临时助手原子替换并重启当前 EXE。
 - DeepSeek 余额从官方 `GET https://api.deepseek.com/user/balance` 读取。程序只在内存中使用当前提供方对应的凭据，不把密钥或余额写入日志。
 - 应用与托盘图标使用 Material Symbols Data Usage 图形，版权与许可见 `THIRD_PARTY_NOTICES.md`。
 
@@ -34,6 +36,7 @@ cargo build --release --offline
 ./target/release/codex-context-hub.exe --balance-check balance-check.txt
 ./target/release/codex-context-hub.exe --usage-check usage-check.txt
 ./target/release/codex-context-hub.exe --active-thread-check active-thread-check.txt
+./target/release/codex-context-hub.exe --update-asset-check update-asset-check.txt
 ./target/release/codex-context-hub.exe --layout-check layout-check.txt
 ```
 

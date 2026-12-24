@@ -796,7 +796,7 @@ pub(crate) fn http_get(url: &str, token: Option<&str>) -> Option<String> {
     let https = url.strip_prefix("https://")?;
     let (host, path) = match https.split_once('/') { Some((h,p)) => (h, format!("/{}",p)), None => (https,"/".into()) };
     unsafe {
-        let agent=wide("CodexContextHub/1.0.2"); let w_host=wide(host); let verb=wide("GET"); let w_path=wide(&path);
+        let agent=wide(&format!("CodexContextHub/{}",current_version())); let w_host=wide(host); let verb=wide("GET"); let w_path=wide(&path);
         // WINHTTP_FLAG_SECURE_DEFAULTS enables the system TLS defaults. The request itself must
         // additionally carry WINHTTP_FLAG_SECURE (0x00800000) when WinHttpConnect uses port 443.
         let ses=WinHttpOpen(agent.as_ptr(),0,null_mut(),null_mut(),0x30000000); if ses.is_null(){return None}

@@ -20,6 +20,7 @@ Cargo.toml / Cargo.lock   应用包定义与依赖锁定
 build.rs                  编译并链接 Windows 图标和版本资源
 src/main.rs               窗口、绘制、会话统计、余额、托盘与设置
 src/uia.rs                UI Automation 定位、工作面识别和安全计算
+src/update.rs             版本比较、Release 解析、SHA-256 与更新状态
 assets/app.rc             EXE 图标及版本信息
 assets/icon.ico           多尺寸应用图标
 assets/icon.png           PNG 预览
@@ -33,7 +34,7 @@ docs/HANDOVER.md          本交接文档
 
 - 产品名和窗口名：**Codex Context Hub**。
 - Cargo 包名与主程序：`codex-context-hub`。
-- 版本：`1.0.2`。
+- 版本：`1.1.0`。
 - 主窗口类：`CodexContextHub`。
 - 设置窗口类：`CodexContextHubSettings`。
 - 当前离线自启动值：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexContextHub`。
@@ -63,6 +64,8 @@ docs/HANDOVER.md          本交接文档
 - 设置窗口提供“登录 Windows 时自动启动”复选框与“保存/取消”按钮。
 - 保存时使用 `RegSetKeyValueW` 写入当前用户 Run 项，值为带引号的当前可执行文件路径；取消勾选时使用 `RegDeleteKeyValueW` 删除。
 - 应用不会自行勾选或修改启动项；只有用户点击“保存”才写入。
+- 设置窗口使用 GDI 自绘的 Codex 风格浅色/深色配色、圆角卡片、自定义开关和按钮，保留原生 BUTTON 的键盘操作。
+- 左下角显示当前 Cargo 版本；有新 Release 时绘制红色 `NEW` 角标。点击版本区域打开更新窗口，使用只读 RichEdit 显示双语 Release Notes。
 
 ## 5. 定位与工作面
 
@@ -130,7 +133,19 @@ rollout 解析使用进程内增量缓存：记录每个文件已消费的字节
 
 `--balance-check <文件>` 只输出 `status=ok` 或失败类别，不输出金额。
 
-## 8. 构建与测试
+## 8. 自动更新
+
+- 每次启动后台查询公开接口 `https://api.github.com/repos/zzygentleman/Codex-Context-Hub/releases/latest`；携带当前应用 User-Agent，不携带账户凭据。
+- 只接受版本号高于当前 `env!("CARGO_PKG_VERSION")` 的正式 Release。草稿、预发布、相同或更旧版本均不显示更新。
+- 从 Release 附件中严格匹配 `CodexContextHub-vX.Y.Z.exe` 与 `CodexContextHub-vX.Y.Z-sha256.txt`，使用 GitHub API 的 Release Asset 地址下载并显式跟随最多 5 次 GitHub 重定向。
+- WinHTTP 以 16 KiB 分块写入 `%LOCALAPPDATA%\CodexContextHub\updates\*.part`，按下载字节数与附件大小更新百分比；关闭更新窗口或取消会终止下载并删除未完成文件。
+- 下载完成后核对文件大小，使用 Windows CNG `BCryptHash` 计算 SHA-256，并与校验文件中精确匹配的 EXE 条目比较。校验失败时保留旧应用并显示原因。
+- 校验成功后把当前 EXE 复制到 `%TEMP%\CodexContextHub-updater-<pid>.exe`，以内部 `--apply-update` 模式启动。助手等待旧进程退出，复制新文件到目标目录的同级临时文件，通过 `ReplaceFileW` 原子覆盖目标并重新启动。
+- 替换失败时助手写回错误信息并重新启动旧版本；新版本启动后读取一次错误信息并在更新窗口提供重试。
+- 新版本启动约 2 秒后清理更新助手和残留 `.part` 文件。启动项继续指向原 EXE 路径，无须修改注册表。
+- 更新不请求 UAC。目标目录必须对当前用户可写；只读目录会在更新窗口中明确失败。
+
+## 9. 构建与测试
 
 当前构建机工具链：
 
@@ -155,7 +170,7 @@ $env:WINDRES='C:\ProgramData\mingw64\bin\windres.exe'
 
 `build.rs` 优先读取 `WINDRES`，其次尝试 `PATH` 中的 `windres`，最后尝试 `%ProgramData%\mingw64\bin\windres.exe`。
 
-当前 21 项测试覆盖：
+当前 29 项测试覆盖：
 
 - 左右贴靠、圆环边界和安全控件避让；
 - 文档工作面优先隐藏、阅读矩形强制换侧或隐藏；
@@ -166,8 +181,9 @@ $env:WINDRES='C:\ProgramData\mingw64\bin\windres.exe'
 - Codex 当前账户作用域和 `/local/<thread-id>` 活动路由解析。
 - rollout 增量偏移读取，确认已有行不会重复计数。
 - 深浅背景主色选择、文字对比色以及安全取色位置生成。
+- 版本解析与比较、Release JSON、附件精确匹配、SHA-256、进度边界和原子文件替换。
 
-## 9. 真实环境验证
+## 10. 真实环境验证
 
 已确认：
 
@@ -177,19 +193,22 @@ $env:WINDRES='C:\ProgramData\mingw64\bin\windres.exe'
 - 托盘菜单可以打开设置窗口；设置窗口可进入 Alt+Tab/任务栏。
 - 自启动开关可写入当前用户 Run 项、指向当前 EXE，取消后正确删除。
 - 活动路由检查在当前 Codex 返回 `active_route=yes`、`root_found=yes`。
+- GitHub `/releases/latest` 查询和 Release Notes 窗口已验证。
+- 真实 v1.0.2 Release 附件通过 API Asset 重定向下载成功，文件大小与 SHA-256 校验成功（`download=ok`、`checksum=ok`）。
 - 文档和图片查看时状态条能够响应工作面变化；Codex 改版后仍需重新执行真实桌面回归。
 
-## 10. 已知限制
+## 11. 已知限制
 
 - 尚无官方 API 单价列表或手动价格刷新 UI。
 - 会话选择依赖 Codex `.codex-global-state.sqlite` 的当前渲染作用域和活动路由；Codex 修改这些内部键后需要重新适配，失败时会回退到最近修改的根会话。
-- 尚无正式安装器、卸载项、开始菜单快捷方式或自动升级。
+- 尚无正式安装器、卸载项或开始菜单快捷方式。
+- 自动更新只支持当前用户可写的 EXE 目录；如果应用位于 Program Files 等只读位置，会提示替换失败而不会请求管理员权限。
 - 文件面板识别依赖当前 Codex 的 UIA 结构和焦点树，Codex 改版后必须用匿名诊断重新确认。
 - 托盘图标使用系统通知区域；被 Windows 折叠到隐藏图标区时需要从 `^` 展开。
 
 建议下一阶段依次完成：官方价格只读页面与缓存、安装/卸载器、更多真实桌面回归。
 
-## 11. 隐私与排错红线
+## 12. 隐私与排错红线
 
 - 不记录、不提交 DeepSeek API 密钥、余额金额或会话正文。
 - 诊断命令只输出匿名结构、矩形和数值计数。
