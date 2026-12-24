@@ -6,7 +6,7 @@ mod uia;
 use std::{collections::{HashMap,HashSet}, ffi::{c_char,c_void,CStr}, fs::{self,File}, io::{BufRead,BufReader,Read,Seek,SeekFrom}, path::{Path,PathBuf}, ptr::null_mut, sync::{Arc,Mutex,OnceLock}, thread};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::{GetModuleHandleW,GetModuleFileNameW,GetProcAddress,LoadLibraryW},Registry::{RegDeleteKeyValueW,RegGetValueW,RegSetKeyValueW,HKEY_CURRENT_USER,REG_SZ,RRF_RT_REG_SZ}},
-    UI::{HiDpi::GetDpiForWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
+    UI::{Controls::{DRAWITEMSTRUCT,ODS_DISABLED,ODS_FOCUS},HiDpi::GetDpiForWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
@@ -251,6 +251,44 @@ fn show_tray_menu(hwnd:HWND) {
 const CHECK_STARTUP_ID:i32=3001;
 const SAVE_SETTINGS_ID:i32=3002;
 const CANCEL_SETTINGS_ID:i32=3003;
+const VERSION_BUTTON_ID:i32=3004;
+
+#[derive(Clone,Copy)]
+struct UiPalette { bg:u32, card:u32, border:u32, text:u32, muted:u32, primary_bg:u32, primary_fg:u32, secondary_bg:u32, secondary_fg:u32, accent:u32 }
+
+fn current_version()->&'static str { env!("CARGO_PKG_VERSION") }
+
+fn appearance_is_dark(appearance:Appearance)->bool {
+    let r=(appearance.background&0xff) as f64; let g=((appearance.background>>8)&0xff) as f64; let b=((appearance.background>>16)&0xff) as f64;
+    0.299*r+0.587*g+0.114*b<128.0
+}
+
+fn ui_palette(appearance:Appearance)->UiPalette {
+    if appearance_is_dark(appearance) {
+        UiPalette{bg:rgb(24,24,24),card:appearance.background,border:rgb(76,76,76),text:rgb(238,238,238),muted:rgb(168,168,168),primary_bg:rgb(238,238,238),primary_fg:rgb(24,24,24),secondary_bg:rgb(66,66,66),secondary_fg:rgb(238,238,238),accent:rgb(76,141,255)}
+    } else {
+        UiPalette{bg:rgb(246,247,249),card:rgb(255,255,255),border:rgb(225,228,232),text:rgb(24,24,24),muted:rgb(108,112,118),primary_bg:rgb(24,24,24),primary_fg:rgb(255,255,255),secondary_bg:rgb(255,255,255),secondary_fg:rgb(32,32,32),accent:rgb(45,105,230)}
+    }
+}
+
+unsafe fn ui_font(scale:f64,pixels:f64,weight:i32)->HFONT {
+    let face=wide("Segoe UI");
+    CreateFontW(-((pixels*scale).round() as i32),0,0,0,weight,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,(DEFAULT_PITCH|FF_DONTCARE) as u32,face.as_ptr())
+}
+
+unsafe fn fill_rect_color(hdc:HDC,rect:&RECT,color:u32) {
+    let brush=CreateSolidBrush(color); FillRect(hdc,rect,brush); DeleteObject(brush as HGDIOBJ);
+}
+
+unsafe fn rounded_rect(hdc:HDC,rect:&RECT,radius:i32,fill:u32,border:u32) {
+    let brush=CreateSolidBrush(fill); let pen=CreatePen(PS_SOLID,1,border); let old_brush=SelectObject(hdc,brush); let old_pen=SelectObject(hdc,pen);
+    RoundRect(hdc,rect.left,rect.top,rect.right,rect.bottom,radius*2,radius*2);
+    SelectObject(hdc,old_brush); SelectObject(hdc,old_pen); DeleteObject(brush as HGDIOBJ); DeleteObject(pen as HGDIOBJ);
+}
+
+unsafe fn draw_text_color(hdc:HDC,text:&str,rect:&mut RECT,color:u32,flags:u32,font:HFONT) {
+    let old=SelectObject(hdc,font); SetBkMode(hdc,1); SetTextColor(hdc,color); let text=wide(text); DrawTextW(hdc,text.as_ptr(),-1,rect,flags); SelectObject(hdc,old);
+}
 
 fn create_settings_control(parent:HWND,class:&str,text:&str,style:u32,id:i32,x:i32,y:i32,w:i32,h:i32) {
     unsafe {
@@ -268,14 +306,49 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
         WM_CREATE => {
             let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0);
             let s=|value:f64|(value*scale).round() as i32;
-            create_settings_control(hwnd,"STATIC","Codex Context Hub",0,0,s(20.0),s(18.0),s(360.0),s(24.0));
-            create_settings_control(hwnd,"STATIC","状态条与模型选择器旁的基础状态显示。",0,0,s(20.0),s(44.0),s(370.0),s(22.0));
-            create_settings_control(hwnd,"BUTTON","登录 Windows 时自动启动",BS_AUTOCHECKBOX as u32|WS_TABSTOP,CHECK_STARTUP_ID,s(20.0),s(82.0),s(360.0),s(28.0));
-            create_settings_control(hwnd,"STATIC","只写入当前用户的启动项，不需要管理员权限。",0,0,s(20.0),s(114.0),s(370.0),s(22.0));
-            create_settings_control(hwnd,"BUTTON","保存",BS_DEFPUSHBUTTON as u32|WS_TABSTOP,SAVE_SETTINGS_ID,s(200.0),s(158.0),s(90.0),s(30.0));
-            create_settings_control(hwnd,"BUTTON","取消",0|WS_TABSTOP,CANCEL_SETTINGS_ID,s(300.0),s(158.0),s(90.0),s(30.0));
+            create_settings_control(hwnd,"BUTTON","登录 Windows 时自动启动",BS_AUTOCHECKBOX as u32|BS_OWNERDRAW as u32|WS_TABSTOP,CHECK_STARTUP_ID,s(28.0),s(88.0),s(384.0),s(44.0));
+            create_settings_control(hwnd,"BUTTON","保存",BS_OWNERDRAW as u32|WS_TABSTOP,SAVE_SETTINGS_ID,s(232.0),s(214.0),s(88.0),s(34.0));
+            create_settings_control(hwnd,"BUTTON","取消",BS_OWNERDRAW as u32|WS_TABSTOP,CANCEL_SETTINGS_ID,s(328.0),s(214.0),s(88.0),s(34.0));
+            create_settings_control(hwnd,"BUTTON","",BS_OWNERDRAW as u32|WS_TABSTOP,VERSION_BUTTON_ID,s(20.0),s(214.0),s(170.0),s(34.0));
             let handle=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !handle.is_null() { SendMessageW(handle,BM_SETCHECK,if startup_registered(){1}else{0},0); }
             0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps:PAINTSTRUCT=std::mem::zeroed(); let hdc=BeginPaint(hwnd,&mut ps); let mut rc:RECT=std::mem::zeroed(); GetClientRect(hwnd,&mut rc);
+            let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let palette=ui_palette(*app.appearance.lock().unwrap()); let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0);
+            fill_rect_color(hdc,&rc,palette.bg);
+            let card=RECT{left:(20.0*scale) as i32,top:(18.0*scale) as i32,right:rc.right-(20.0*scale) as i32,bottom:(172.0*scale) as i32};
+            rounded_rect(hdc,&card,(12.0*scale) as i32,palette.card,palette.border);
+            let title_font=ui_font(scale,19.0,600); let body_font=ui_font(scale,13.0,400);
+            let mut title=RECT{left:(42.0*scale) as i32,top:(36.0*scale) as i32,right:rc.right-(42.0*scale) as i32,bottom:(66.0*scale) as i32};
+            draw_text_color(hdc,"Codex Context Hub",&mut title,palette.text,DT_LEFT|DT_SINGLELINE|DT_VCENTER,title_font);
+            let mut subtitle=RECT{left:(42.0*scale) as i32,top:(64.0*scale) as i32,right:rc.right-(42.0*scale) as i32,bottom:(88.0*scale) as i32};
+            draw_text_color(hdc,"状态条与模型选择器旁的基础状态显示。",&mut subtitle,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,body_font);
+            let mut hint=RECT{left:(42.0*scale) as i32,top:(136.0*scale) as i32,right:rc.right-(42.0*scale) as i32,bottom:(162.0*scale) as i32};
+            draw_text_color(hdc,"只写入当前用户的启动项，不需要管理员权限。",&mut hint,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,body_font);
+            DeleteObject(title_font as HGDIOBJ); DeleteObject(body_font as HGDIOBJ); EndPaint(hwnd,&ps); 0
+        }
+        WM_DRAWITEM => {
+            let draw=&*(lp as *const DRAWITEMSTRUCT); let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let palette=ui_palette(*app.appearance.lock().unwrap()); let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0); let id=wp as i32;
+            if id==CHECK_STARTUP_ID {
+                fill_rect_color(draw.hDC,&draw.rcItem,palette.card);
+                let font=ui_font(scale,14.0,500); let mut label=draw.rcItem; label.left+=(12.0*scale) as i32; label.right-=(78.0*scale) as i32;
+                draw_text_color(draw.hDC,"登录 Windows 时自动启动",&mut label,palette.text,DT_LEFT|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ);
+                let checked=SendMessageW(draw.hwndItem,BM_GETCHECK,0,0)==1; let th=(28.0*scale) as i32; let tr=RECT{left:draw.rcItem.right-(66.0*scale) as i32,top:draw.rcItem.top+(draw.rcItem.bottom-draw.rcItem.top-th)/2,right:draw.rcItem.right-(14.0*scale) as i32,bottom:0}; let tr=RECT{bottom:tr.top+th,..tr};
+                rounded_rect(draw.hDC,&tr,(14.0*scale) as i32,if checked{palette.accent}else{palette.border},if checked{palette.accent}else{palette.border});
+                let pad=(4.0*scale) as i32; let diameter=th-pad*2; let knob_left=if checked{tr.right-pad-diameter}else{tr.left+pad}; let knob=RECT{left:knob_left,top:tr.top+pad,right:knob_left+diameter,bottom:tr.top+pad+diameter};
+                let brush=CreateSolidBrush(rgb(255,255,255)); let pen=CreatePen(PS_SOLID,1,rgb(255,255,255)); let ob=SelectObject(draw.hDC,brush); let op=SelectObject(draw.hDC,pen); Ellipse(draw.hDC,knob.left,knob.top,knob.right,knob.bottom); SelectObject(draw.hDC,ob); SelectObject(draw.hDC,op); DeleteObject(brush as HGDIOBJ); DeleteObject(pen as HGDIOBJ);
+                if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
+            } else if id==VERSION_BUTTON_ID {
+                fill_rect_color(draw.hDC,&draw.rcItem,palette.bg); let font=ui_font(scale,12.0,500); let version=format!("v{}",current_version()); let mut rect=draw.rcItem; rect.left+=(8.0*scale) as i32;
+                draw_text_color(draw.hDC,&version,&mut rect,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ); if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
+            } else {
+                let primary=id==SAVE_SETTINGS_ID; let disabled=draw.itemState&ODS_DISABLED!=0; let fill=if primary{palette.primary_bg}else{palette.secondary_bg}; let fg=if disabled{palette.muted}else if primary{palette.primary_fg}else{palette.secondary_fg};
+                rounded_rect(draw.hDC,&draw.rcItem,(8.0*scale) as i32,fill,if primary{fill}else{palette.border}); let font=ui_font(scale,13.0,600); let label=if primary{"保存"}else{"取消"}; let mut rect=draw.rcItem;
+                draw_text_color(draw.hDC,label,&mut rect,fg,DT_CENTER|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ); if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
+            }
+            1
         }
         WM_COMMAND => {
             let id=(wp&0xFFFF) as i32;
@@ -313,7 +386,7 @@ fn open_settings(main_hwnd:HWND) {
         RegisterClassW(&wc);
         let scale=uia::dpi_scale(main_hwnd);
         let title=wide("Codex Context Hub 设置");
-        let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,(420.0*scale) as i32,(230.0*scale) as i32,null_mut(),null_mut(),instance,app_ptr as *mut c_void);
+        let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,(438.0*scale) as i32,(304.0*scale) as i32,null_mut(),null_mut(),instance,app_ptr as *mut c_void);
         if hwnd.is_null() { return; }
         if let Ok(mut current)=app.settings_hwnd.lock() { *current=hwnd as isize; }
         ShowWindow(hwnd,SW_SHOW); UpdateWindow(hwnd); SetForegroundWindow(hwnd);
@@ -674,7 +747,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
         }
         WM_TIMER => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
             let placement=app.placement.lock().unwrap().clone();
-            if refresh_appearance(app,&placement) { InvalidateRect(hwnd,null_mut(),0); }
+            if refresh_appearance(app,&placement) { InvalidateRect(hwnd,null_mut(),0); if let Ok(settings)=app.settings_hwnd.lock() { if *settings!=0 && IsWindow(*settings as HWND)!=0 { RedrawWindow(*settings as HWND,null_mut(),null_mut(),RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW); } } }
             let usage_due={ let mut last=app.last_usage_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=USAGE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
             let balance_due={ let mut last=app.last_balance_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=BALANCE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
             let hwnd_value=hwnd as isize;
@@ -926,3 +999,4 @@ experimental_bearer_token = "other-token"
         assert!(parse_active_thread(owner,r#"{"route":"/local/not-a-thread"}"#).is_none());
     }
 }
+
