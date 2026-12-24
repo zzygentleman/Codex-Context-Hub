@@ -1,17 +1,19 @@
 #![windows_subsystem = "windows"]
 
 mod uia;
+mod update;
 
 
 use std::{collections::{HashMap,HashSet}, ffi::{c_char,c_void,CStr}, fs::{self,File}, io::{BufRead,BufReader,Read,Seek,SeekFrom}, path::{Path,PathBuf}, ptr::null_mut, sync::{Arc,Mutex,OnceLock}, thread};
 use windows_sys::Win32::{
     Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::{GetModuleHandleW,GetModuleFileNameW,GetProcAddress,LoadLibraryW},Registry::{RegDeleteKeyValueW,RegGetValueW,RegSetKeyValueW,HKEY_CURRENT_USER,REG_SZ,RRF_RT_REG_SZ}},
-    UI::{Controls::{DRAWITEMSTRUCT,ODS_DISABLED,ODS_FOCUS},HiDpi::GetDpiForWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
+    UI::{Controls::{DRAWITEMSTRUCT,ODS_DISABLED,ODS_FOCUS},HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::EnableWindow,Shell::{Shell_NotifyIconW,NOTIFYICONDATAW,NIF_ICON,NIF_MESSAGE,NIF_TIP,NIM_ADD,NIM_DELETE},WindowsAndMessaging::*},
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_PLACE: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
+const WM_APP_UPDATE: u32 = WM_APP + 4;
 const TIMER_REFRESH: usize = 1;
 const TRAY_ID: u32 = 1;
 const CMD_SETTINGS: usize = 2001;
@@ -56,6 +58,8 @@ struct App {
     last_balance_fetch: Mutex<Option<std::time::Instant>>,
     settings_hwnd: Mutex<isize>,
     appearance: Mutex<Appearance>,
+    update_state: Arc<Mutex<update::UpdateState>>,
+    update_hwnd: Mutex<isize>,
 }
 const USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const BALANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -252,6 +256,9 @@ const CHECK_STARTUP_ID:i32=3001;
 const SAVE_SETTINGS_ID:i32=3002;
 const CANCEL_SETTINGS_ID:i32=3003;
 const VERSION_BUTTON_ID:i32=3004;
+const UPDATE_PRIMARY_ID:i32=4101;
+const UPDATE_CLOSE_ID:i32=4102;
+const UPDATE_NOTES_ID:i32=4103;
 
 #[derive(Clone,Copy)]
 struct UiPalette { bg:u32, card:u32, border:u32, text:u32, muted:u32, primary_bg:u32, primary_fg:u32, secondary_bg:u32, secondary_fg:u32, accent:u32 }
@@ -294,6 +301,130 @@ fn create_settings_control(parent:HWND,class:&str,text:&str,style:u32,id:i32,x:i
     unsafe {
         let class=wide(class); let text=wide(text); let instance=GetModuleHandleW(null_mut());
         CreateWindowExW(0,class.as_ptr(),text.as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,id as usize as *mut c_void,instance,null_mut());
+    }
+}
+
+fn request_update_check(state:Arc<Mutex<update::UpdateState>>,main_hwnd:isize) {
+    {
+        let mut current=state.lock().unwrap();
+        if current.is_busy(){return;}
+        *current=update::UpdateState::Checking;
+    }
+    unsafe { PostMessageW(main_hwnd as HWND,WM_APP_UPDATE,0,0); }
+    thread::spawn(move||{
+        let result=update::check_latest(current_version());
+        *state.lock().unwrap()=result;
+        unsafe { PostMessageW(main_hwnd as HWND,WM_APP_UPDATE,0,0); }
+    });
+}
+
+#[repr(C)]
+struct CharFormatW { size:u32, mask:u32, effects:u32, height:i32, offset:i32, color:u32, charset:u8, pitch:u8, face:[u16;32] }
+
+fn update_window_state(app:&App)->update::UpdateState { app.update_state.lock().unwrap().clone() }
+
+fn refresh_update_window(hwnd:HWND,app:&App) {
+    unsafe {
+        let state=update_window_state(app); let palette=ui_palette(*app.appearance.lock().unwrap());
+        let notes=GetDlgItem(hwnd,UPDATE_NOTES_ID); if !notes.is_null() {
+            let text=match &state {
+                update::UpdateState::Available(release)=>update::format_release_notes(&release.notes),
+                update::UpdateState::UpToDate{current,latest}=>format!("当前版本：v{}\r\nGitHub 最新版本：v{}\r\n\r\n已是最新版本。",current,latest),
+                update::UpdateState::Failed{message,release:Some(release)}=>format!("{}\r\n\r\n{}",message,update::format_release_notes(&release.notes)),
+                update::UpdateState::Failed{message,release:None}=>message.clone(),
+                update::UpdateState::Checking|update::UpdateState::Idle=>"正在检查 GitHub 最新版本…".into(),
+                update::UpdateState::Downloading{version,..}=>format!("正在下载 v{} 更新…",version),
+                update::UpdateState::Verifying{version}=>format!("正在校验 v{} 更新文件…",version),
+                update::UpdateState::Ready{version}=>format!("v{} 已准备完成。",version),
+            };
+            let text=wide(&text); SetWindowTextW(notes,text.as_ptr());
+            SendMessageW(notes,0x0443,0,palette.card as isize);
+            let mut format=CharFormatW{size:std::mem::size_of::<CharFormatW>() as u32,mask:0x40000000,effects:0,height:0,offset:0,color:palette.text,charset:0,pitch:0,face:[0;32]};
+            SendMessageW(notes,0x0444,4,&mut format as *mut CharFormatW as isize);
+        }
+        let primary=GetDlgItem(hwnd,UPDATE_PRIMARY_ID);
+        if !primary.is_null() {
+            let (label,enabled)=match &state {
+                update::UpdateState::Available(release) if release.installable()=>(format!("更新到 v{}",release.version),true),
+                update::UpdateState::Available(_)=>("无法自动更新".into(),false),
+                update::UpdateState::Failed{release:Some(release),..} if release.installable()=>(format!("重试更新 v{}",release.version),true),
+                update::UpdateState::Failed{release:None,..}=>("重试检查".into(),true),
+                update::UpdateState::Downloading{percent,..}=>(format!("下载中 {}%",percent),false),
+                update::UpdateState::Verifying{..}=>("正在校验…".into(),false),
+                update::UpdateState::Ready{..}=>("正在重启…".into(),false),
+                _=>("检查更新".into(),false),
+            };
+            let text=wide(&label); SetWindowTextW(primary,text.as_ptr()); EnableWindow(primary,if enabled{1}else{0});
+        }
+        InvalidateRect(hwnd,null_mut(),1);
+    }
+}
+
+unsafe extern "system" fn update_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    if msg==WM_NCCREATE { let create=&*(lp as *const CREATESTRUCTW); SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize); }
+    let app_ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App;
+    if !app_ptr.is_null() {
+        let app=&*app_ptr;
+        match msg {
+            WM_CREATE => {
+                let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0); let s=|v:f64|(v*scale).round() as i32; let instance=GetModuleHandleW(null_mut());
+                let library=wide("Msftedit.dll"); let note_module=LoadLibraryW(library.as_ptr());
+                let notes_class=if note_module.is_null(){wide("EDIT")}else{wide("RICHEDIT50W")}; let notes_text=wide("");
+                let notes_style=WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE as u32|ES_READONLY as u32|ES_AUTOVSCROLL as u32|ES_NOHIDESEL as u32;
+                let notes=CreateWindowExW(0,notes_class.as_ptr(),notes_text.as_ptr(),notes_style,s(22.0),s(86.0),s(516.0),s(292.0),hwnd,UPDATE_NOTES_ID as usize as *mut c_void,instance,null_mut());
+                SendMessageW(notes,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT) as usize,1);
+                create_settings_control(hwnd,"BUTTON","检查更新",BS_OWNERDRAW as u32|WS_TABSTOP,UPDATE_PRIMARY_ID,s(336.0),s(452.0),s(112.0),s(36.0));
+                create_settings_control(hwnd,"BUTTON","关闭",BS_OWNERDRAW as u32|WS_TABSTOP,UPDATE_CLOSE_ID,s(458.0),s(452.0),s(80.0),s(36.0));
+                refresh_update_window(hwnd,app); 0
+            }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps:PAINTSTRUCT=std::mem::zeroed(); let hdc=BeginPaint(hwnd,&mut ps); let mut rc:RECT=std::mem::zeroed(); GetClientRect(hwnd,&mut rc); let palette=ui_palette(*app.appearance.lock().unwrap()); let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0);
+                fill_rect_color(hdc,&rc,palette.bg); let state=update_window_state(app);
+                let (title,status)=match &state {
+                    update::UpdateState::Available(release)=>(format!("发现新版本 v{}",release.version),format!("当前 v{}  ·  最新 v{}",current_version(),release.version)),
+                    update::UpdateState::UpToDate{..}=>("已是最新版本".into(),format!("当前版本 v{}",current_version())),
+                    update::UpdateState::Failed{message,release:Some(release)}=>(format!("更新到 v{}",release.version),message.clone()),
+                    update::UpdateState::Failed{message,release:None}=>("检查更新失败".into(),message.clone()),
+                    update::UpdateState::Downloading{percent,..}=>("正在下载更新".into(),format!("下载进度 {}%",percent)),
+                    update::UpdateState::Verifying{..}=>("正在校验更新".into(),"正在验证 SHA-256 与文件大小".into()),
+                    update::UpdateState::Ready{version}=>("准备重启更新".into(),format!("v{} 已准备完成",version)),
+                    _=>("检查更新".into(),"正在查询 GitHub 最新正式版本".into()),
+                };
+                let title_font=ui_font(scale,20.0,600); let body_font=ui_font(scale,13.0,400); let mut title_rect=RECT{left:(24.0*scale) as i32,top:(22.0*scale) as i32,right:rc.right-(24.0*scale) as i32,bottom:(56.0*scale) as i32}; draw_text_color(hdc,&title,&mut title_rect,palette.text,DT_LEFT|DT_SINGLELINE|DT_VCENTER,title_font);
+                let mut status_rect=RECT{left:(24.0*scale) as i32,top:(54.0*scale) as i32,right:rc.right-(24.0*scale) as i32,bottom:(80.0*scale) as i32}; draw_text_color(hdc,&status,&mut status_rect,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,body_font);
+                if let update::UpdateState::Downloading{percent,..}=state { let bar=RECT{left:(24.0*scale) as i32,top:(392.0*scale) as i32,right:rc.right-(24.0*scale) as i32,bottom:(402.0*scale) as i32}; rounded_rect(hdc,&bar,(5.0*scale) as i32,palette.border,palette.border); let mut fill=bar; fill.right=fill.left+((fill.right-fill.left)*percent as i32/100); if fill.right>fill.left { rounded_rect(hdc,&fill,(5.0*scale) as i32,palette.accent,palette.accent); } }
+                DeleteObject(title_font as HGDIOBJ); DeleteObject(body_font as HGDIOBJ); EndPaint(hwnd,&ps); 0
+            }
+            WM_DRAWITEM => {
+                let draw=&*(lp as *const DRAWITEMSTRUCT); let palette=ui_palette(*app.appearance.lock().unwrap()); let scale=(GetDpiForWindow(hwnd) as f64/96.0).max(1.0); let primary=wp as i32==UPDATE_PRIMARY_ID; let disabled=draw.itemState&ODS_DISABLED!=0; let fill=if primary{palette.primary_bg}else{palette.secondary_bg}; let fg=if disabled{palette.muted}else if primary{palette.primary_fg}else{palette.secondary_fg};
+                rounded_rect(draw.hDC,&draw.rcItem,(8.0*scale) as i32,fill,if primary{fill}else{palette.border}); let font=ui_font(scale,13.0,600); let mut rect=draw.rcItem; let label=wide(""); let _=label; let mut buffer=[0u16;64]; GetWindowTextW(draw.hwndItem,buffer.as_mut_ptr(),buffer.len() as i32); let text=String::from_utf16_lossy(&buffer[..buffer.iter().position(|c|*c==0).unwrap_or(buffer.len())]);
+                draw_text_color(draw.hDC,&text,&mut rect,fg,DT_CENTER|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ); if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); } 1
+            }
+            WM_COMMAND => {
+                let id=(wp&0xFFFF) as i32;
+                if id==UPDATE_CLOSE_ID { DestroyWindow(hwnd); }
+                else if id==UPDATE_PRIMARY_ID {
+                    let state=update_window_state(app);
+                    if matches!(state,update::UpdateState::Failed{release:None,..}) { request_update_check(app.update_state.clone(),GetParent(hwnd) as isize); }
+                }
+                0
+            }
+            WM_APP_UPDATE => { refresh_update_window(hwnd,app); 0 }
+            WM_CLOSE => { DestroyWindow(hwnd); 0 }
+            WM_DESTROY => { if let Ok(mut current)=app.update_hwnd.lock() { *current=0; } 0 }
+            _ => DefWindowProcW(hwnd,msg,wp,lp),
+        }
+    } else { DefWindowProcW(hwnd,msg,wp,lp) }
+}
+
+fn open_update_window(settings_hwnd:HWND) {
+    unsafe {
+        let app_ptr=GetWindowLongPtrW(settings_hwnd,GWLP_USERDATA) as *const App; if app_ptr.is_null(){return;} let app=&*app_ptr;
+        if let Ok(current)=app.update_hwnd.lock() { if *current!=0 && IsWindow(*current as HWND)!=0 { ShowWindow(*current as HWND,SW_SHOW); SetForegroundWindow(*current as HWND); return; } }
+        let instance=GetModuleHandleW(null_mut()); let class=wide("CodexContextHubUpdate"); let wc=WNDCLASSW{style:0,lpfnWndProc:Some(update_proc),cbClsExtra:0,cbWndExtra:0,hInstance:instance,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:class.as_ptr()}; RegisterClassW(&wc);
+        let scale=uia::dpi_scale(settings_hwnd); let title=wide("Codex Context Hub 更新"); let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,(580.0*scale) as i32,(548.0*scale) as i32,settings_hwnd,null_mut(),instance,app_ptr as *mut c_void);
+        if hwnd.is_null(){return;} if let Ok(mut current)=app.update_hwnd.lock(){*current=hwnd as isize;} ShowWindow(hwnd,SW_SHOW); UpdateWindow(hwnd); SetForegroundWindow(hwnd);
     }
 }
 
@@ -342,7 +473,9 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
                 if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
             } else if id==VERSION_BUTTON_ID {
                 fill_rect_color(draw.hDC,&draw.rcItem,palette.bg); let font=ui_font(scale,12.0,500); let version=format!("v{}",current_version()); let mut rect=draw.rcItem; rect.left+=(8.0*scale) as i32;
-                draw_text_color(draw.hDC,&version,&mut rect,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,font); DeleteObject(font as HGDIOBJ); if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
+                draw_text_color(draw.hDC,&version,&mut rect,palette.muted,DT_LEFT|DT_SINGLELINE|DT_VCENTER,font);
+                if app.update_state.lock().unwrap().has_new() { let badge=RECT{left:draw.rcItem.left+(76.0*scale) as i32,top:draw.rcItem.top+(7.0*scale) as i32,right:draw.rcItem.left+(116.0*scale) as i32,bottom:draw.rcItem.top+(27.0*scale) as i32}; rounded_rect(draw.hDC,&badge,(10.0*scale) as i32,rgb(229,72,77),rgb(229,72,77)); let badge_font=ui_font(scale,10.0,700); let mut badge_rect=badge; draw_text_color(draw.hDC,"NEW",&mut badge_rect,rgb(255,255,255),DT_CENTER|DT_SINGLELINE|DT_VCENTER,badge_font); DeleteObject(badge_font as HGDIOBJ); }
+                DeleteObject(font as HGDIOBJ); if draw.itemState&ODS_FOCUS!=0 { DrawFocusRect(draw.hDC,&draw.rcItem); }
             } else {
                 let primary=id==SAVE_SETTINGS_ID; let disabled=draw.itemState&ODS_DISABLED!=0; let fill=if primary{palette.primary_bg}else{palette.secondary_bg}; let fg=if disabled{palette.muted}else if primary{palette.primary_fg}else{palette.secondary_fg};
                 rounded_rect(draw.hDC,&draw.rcItem,(8.0*scale) as i32,fill,if primary{fill}else{palette.border}); let font=ui_font(scale,13.0,600); let label=if primary{"保存"}else{"取消"}; let mut rect=draw.rcItem;
@@ -359,12 +492,18 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
                 }
                 DestroyWindow(hwnd);
             } else if id==CANCEL_SETTINGS_ID { DestroyWindow(hwnd); }
+            else if id==VERSION_BUTTON_ID { open_update_window(hwnd); }
+            0
+        }
+        WM_APP_UPDATE => {
+            RedrawWindow(hwnd,null_mut(),null_mut(),RDW_INVALIDATE|RDW_ALLCHILDREN);
+            let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App; if !ptr.is_null(){let app=&*ptr; if let Ok(update)=app.update_hwnd.lock(){if *update!=0 && IsWindow(*update as HWND)!=0{PostMessageW(*update as HWND,WM_APP_UPDATE,0,0);}}}
             0
         }
         WM_CLOSE => { DestroyWindow(hwnd); 0 }
         WM_DESTROY => {
             let ptr=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App;
-            if !ptr.is_null() { if let Ok(mut current)=(*ptr).settings_hwnd.lock() { *current=0; } }
+            if !ptr.is_null() { let app=&*ptr; if let Ok(update)=app.update_hwnd.lock(){if *update!=0 && IsWindow(*update as HWND)!=0{PostMessageW(*update as HWND,WM_CLOSE,0,0);}} if let Ok(mut current)=app.settings_hwnd.lock() { *current=0; } }
             0
         }
         _ => DefWindowProcW(hwnd,msg,wp,lp),
@@ -647,7 +786,7 @@ extern "system" {
     fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
 }
 
-fn http_get(url: &str, token: Option<&str>) -> Option<String> {
+pub(crate) fn http_get(url: &str, token: Option<&str>) -> Option<String> {
     let https = url.strip_prefix("https://")?;
     let (host, path) = match https.split_once('/') { Some((h,p)) => (h, format!("/{}",p)), None => (https,"/".into()) };
     unsafe {
@@ -756,6 +895,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
             0 }
         WM_APP_REFRESH => { InvalidateRect(hwnd,null_mut(),1); 0 }
         WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { refresh_appearance(app,&p); SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),1); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
+        WM_APP_UPDATE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); if let Ok(settings)=app.settings_hwnd.lock(){if *settings!=0 && IsWindow(*settings as HWND)!=0{PostMessageW(*settings as HWND,WM_APP_UPDATE,0,0);}} 0 }
         WM_APP_TRAY => {
             match lp as u32 {
                 WM_LBUTTONUP|WM_LBUTTONDBLCLK => open_settings(hwnd),
@@ -864,7 +1004,7 @@ fn main() {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0),appearance:Mutex::new(Appearance::default())}); let placement=app.placement.clone(); let app_ptr=Box::into_raw(app);
+        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0),appearance:Mutex::new(Appearance::default()),update_state:Arc::new(Mutex::new(update::UpdateState::Idle)),update_hwnd:Mutex::new(0)}); let placement=app.placement.clone(); let update_state=app.update_state.clone(); let app_ptr=Box::into_raw(app);
         let hinst=GetModuleHandleW(null_mut());
         let wc=WNDCLASSW{style:0,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:hinst,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:cls.as_ptr()};
         RegisterClassW(&wc);
@@ -873,6 +1013,7 @@ fn main() {
         // WS_EX_LAYERED windows stay invisible until an explicit layered-window attribute is set.
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,app_ptr as isize); SetTimer(hwnd,TIMER_REFRESH,1000,None); add_tray_icon(hwnd);
+        request_update_check(update_state,hwnd as isize);
         let wake_hwnd=hwnd as isize;
         let model_hint=read_model_hint();
         uia::run(placement, move || { PostMessageW(wake_hwnd as HWND,WM_APP_PLACE,0,0); }, model_hint);
