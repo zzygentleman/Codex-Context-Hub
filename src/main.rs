@@ -42,12 +42,20 @@ impl Default for View {
     fn default()->Self { Self { usage: UsageSnapshot::default(), balance: "余额 —".into() } }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Appearance { background:u32, foreground:u32 }
+
+impl Default for Appearance {
+    fn default()->Self { Self { background:rgb(255,255,255), foreground:rgb(102,102,107) } }
+}
+
 struct App {
     view: Arc<Mutex<View>>,
     placement: Arc<Mutex<uia::Placement>>,
     last_usage_fetch: Mutex<Option<std::time::Instant>>,
     last_balance_fetch: Mutex<Option<std::time::Instant>>,
     settings_hwnd: Mutex<isize>,
+    appearance: Mutex<Appearance>,
 }
 const USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const BALANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -148,6 +156,33 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 fn rgb(r:u8,g:u8,b:u8)->u32 {(r as u32)|((g as u32)<<8)|((b as u32)<<16)}
 
 fn app_icon()->HICON { unsafe { LoadIconW(GetModuleHandleW(null_mut()),1usize as *const u16) } }
+
+fn dominant_color(samples:&[u32])->Option<u32> {
+    let mut counts:HashMap<u32,usize>=HashMap::new();
+    for color in samples.iter().copied().filter(|color|*color!=0xffff_ffff) { *counts.entry(color).or_default()+=1; }
+    counts.into_iter().max_by_key(|(_,count)|*count).map(|(color,_)|color)
+}
+
+fn foreground_for(background:u32)->u32 {
+    let r=(background&0xff) as f64; let g=((background>>8)&0xff) as f64; let b=((background>>16)&0xff) as f64;
+    if 0.299*r+0.587*g+0.114*b<128.0 { rgb(220,220,220) } else { rgb(102,102,107) }
+}
+
+fn sample_background(points:&[(i32,i32)])->Option<u32> {
+    if points.is_empty(){return None;}
+    unsafe {
+        let hdc=GetDC(null_mut()); if hdc.is_null(){return None;}
+        let colors=points.iter().map(|(x,y)|GetPixel(hdc,*x,*y)).collect::<Vec<_>>(); ReleaseDC(null_mut(),hdc);
+        dominant_color(&colors)
+    }
+}
+
+fn refresh_appearance(app:&App,placement:&uia::Placement)->bool {
+    if !placement.visible { return false; }
+    let Some(background)=sample_background(&placement.background_points) else { return false; };
+    let next=Appearance{background,foreground:foreground_for(background)}; let mut current=app.appearance.lock().unwrap();
+    if *current==next { false } else { *current=next; true }
+}
 
 fn copy_tooltip(dst:&mut [u16],text:&str) {
     let values:Vec<u16>=text.encode_utf16().take(dst.len().saturating_sub(1)).collect();
@@ -543,7 +578,7 @@ fn http_get(url: &str, token: Option<&str>) -> Option<String> {
     let https = url.strip_prefix("https://")?;
     let (host, path) = match https.split_once('/') { Some((h,p)) => (h, format!("/{}",p)), None => (https,"/".into()) };
     unsafe {
-        let agent=wide("CodexContextHub/1.0.1"); let w_host=wide(host); let verb=wide("GET"); let w_path=wide(&path);
+        let agent=wide("CodexContextHub/1.0.2"); let w_host=wide(host); let verb=wide("GET"); let w_path=wide(&path);
         // WINHTTP_FLAG_SECURE_DEFAULTS enables the system TLS defaults. The request itself must
         // additionally carry WINHTTP_FLAG_SECURE (0x00800000) when WinHttpConnect uses port 443.
         let ses=WinHttpOpen(agent.as_ptr(),0,null_mut(),null_mut(),0x30000000); if ses.is_null(){return None}
@@ -627,16 +662,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
         WM_PAINT => {
             let mut ps:PAINTSTRUCT=std::mem::zeroed(); let hdc=BeginPaint(hwnd,&mut ps);
             let mut rc:RECT=std::mem::zeroed(); GetClientRect(hwnd,&mut rc);
-            let white=CreateSolidBrush(rgb(255,255,255)); FillRect(hdc,&rc,white); DeleteObject(white as HGDIOBJ);
             let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
+            let appearance=*app.appearance.lock().unwrap();
+            let background=CreateSolidBrush(appearance.background); FillRect(hdc,&rc,background); DeleteObject(background as HGDIOBJ);
             let align_right=app.placement.lock().unwrap().align_right;
             let view=app.view.lock().unwrap();
-            let (previous,font)=select_ui_font(hdc); SetBkMode(hdc,1); SetTextColor(hdc,rgb(102,102,107));
+            let (previous,font)=select_ui_font(hdc); SetBkMode(hdc,1); SetTextColor(hdc,appearance.foreground);
             let text=choose_view_text(hdc,(rc.right-rc.left-24).max(1),&view); let wt=wide(&text);
             let flags=(if align_right {DT_RIGHT}else{DT_LEFT})|DT_VCENTER|DT_SINGLELINE;
             let mut r=rc; r.left+=12;r.right-=12; DrawTextW(hdc,wt.as_ptr(),-1,&mut r,flags); release_ui_font(hdc,previous,font); EndPaint(hwnd,&ps); 0
         }
         WM_TIMER => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
+            let placement=app.placement.lock().unwrap().clone();
+            if refresh_appearance(app,&placement) { InvalidateRect(hwnd,null_mut(),0); }
             let usage_due={ let mut last=app.last_usage_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=USAGE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
             let balance_due={ let mut last=app.last_balance_fetch.lock().unwrap(); let due=last.map(|t|t.elapsed()>=BALANCE_INTERVAL).unwrap_or(true); if due {*last=Some(std::time::Instant::now());} due };
             let hwnd_value=hwnd as isize;
@@ -644,7 +682,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
             if balance_due { let view=app.view.clone(); thread::spawn(move||{let balance=deepseek_balance(); view.lock().unwrap().balance=balance; PostMessageW(hwnd_value as HWND,WM_APP_REFRESH,0,0);}); }
             0 }
         WM_APP_REFRESH => { InvalidateRect(hwnd,null_mut(),1); 0 }
-        WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),1); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
+        WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { refresh_appearance(app,&p); SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),1); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
         WM_APP_TRAY => {
             match lp as u32 {
                 WM_LBUTTONUP|WM_LBUTTONDBLCLK => open_settings(hwnd),
@@ -753,7 +791,7 @@ fn main() {
                 thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0)}); let placement=app.placement.clone(); let app_ptr=Box::into_raw(app);
+        let app=Box::new(App{view:Arc::new(Mutex::new(View::default())),placement:Arc::new(Mutex::new(uia::Placement::default())),last_usage_fetch:Mutex::new(None),last_balance_fetch:Mutex::new(None),settings_hwnd:Mutex::new(0),appearance:Mutex::new(Appearance::default())}); let placement=app.placement.clone(); let app_ptr=Box::into_raw(app);
         let hinst=GetModuleHandleW(null_mut());
         let wc=WNDCLASSW{style:0,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,hInstance:hinst,hIcon:app_icon(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as HBRUSH,lpszMenuName:null_mut(),lpszClassName:cls.as_ptr()};
         RegisterClassW(&wc);
@@ -869,6 +907,14 @@ experimental_bearer_token = "other-token"
         assert_eq!(startup_command(r"C:\Program Files\Codex Context Hub\app.exe"),r#""C:\Program Files\Codex Context Hub\app.exe""#);
         assert_eq!(RUN_VALUE,"CodexContextHub");
         assert!(RUN_KEY.starts_with("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    }
+
+    #[test]
+    fn dominant_color_matches_composer_background() {
+        let dark=rgb(54,54,54); let white=rgb(255,255,255);
+        assert_eq!(dominant_color(&[dark,white,dark,0xffff_ffff,dark]),Some(dark));
+        assert_eq!(foreground_for(dark),rgb(220,220,220));
+        assert_eq!(foreground_for(white),rgb(102,102,107));
     }
 
     #[test]

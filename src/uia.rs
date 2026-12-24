@@ -112,6 +112,7 @@ pub struct Placement {
     pub doc: bool,
     pub reason: PlaceReason,
     pub align_right: bool,
+    pub background_points: Vec<(i32, i32)>,
 }
 
 impl Default for Placement {
@@ -125,6 +126,7 @@ impl Default for Placement {
             doc: false,
             reason: PlaceReason::QueryUnavailable,
             align_right: false,
+            background_points: Vec::new(),
         }
     }
 }
@@ -178,7 +180,7 @@ impl Rect {
             && self.bottom >= other.bottom
     }
 
-    fn as_placement(&self, align_right: bool) -> Placement {
+    fn as_placement(&self, align_right: bool, background_points: Vec<(i32, i32)>) -> Placement {
         Placement {
             x: self.left,
             y: self.top,
@@ -188,6 +190,7 @@ impl Rect {
             doc: false,
             reason: PlaceReason::Valid,
             align_right,
+            background_points,
         }
     }
 }
@@ -205,6 +208,19 @@ pub struct Geometry {
 
 fn overlaps_row(a: &Rect, b: &Rect) -> bool {
     a.top < b.bottom && a.bottom > b.top
+}
+
+fn background_points(g:&Geometry,candidate:&Rect)->Vec<(i32,i32)> {
+    let mut points=Vec::new();
+    for y in [16,28,40,52,64] {
+        for x in [20,35,50,65,80] {
+            let point=(g.composer.left+g.composer.width()*x/100,g.composer.top+g.composer.height()*y/100);
+            let probe=Rect{left:point.0-2,top:point.1-2,right:point.0+3,bottom:point.1+3};
+            if !g.composer.contains(&probe) || probe.intersects(candidate) || probe.intersects(&g.model) || g.ring.map(|r|probe.intersects(&r)).unwrap_or(false) || g.controls.iter().any(|r|probe.intersects(r)) || g.documents.iter().any(|r|probe.intersects(r)) { continue; }
+            points.push(point);
+        }
+    }
+    points
 }
 
 fn candidate_clear(g: &Geometry, candidate: &Rect) -> bool {
@@ -373,7 +389,8 @@ pub fn place(g: &Geometry, scale: f64) -> Placement {
 
     for (candidate, on_left) in candidates {
         if candidate_clear(g, &candidate) {
-            return candidate.as_placement(on_left);
+            let points=background_points(g,&candidate);
+            return candidate.as_placement(on_left,points);
         }
     }
 
@@ -1754,6 +1771,8 @@ mod tests {
         let p = place(&sample(Surface::Chat), 1.5);
         assert!(p.visible && !p.doc);
         assert!(p.align_right);
+        assert!(!p.background_points.is_empty());
+        assert!(p.background_points.iter().all(|(x,y)|*x>=1120 && *x<=2224 && *y>=1346 && *y<=1493));
         assert_eq!((p.x, p.y, p.width, p.height), (1375, 1438, 504, 45));
     }
 

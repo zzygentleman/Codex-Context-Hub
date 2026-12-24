@@ -33,7 +33,7 @@ docs/HANDOVER.md          本交接文档
 
 - 产品名和窗口名：**Codex Context Hub**。
 - Cargo 包名与主程序：`codex-context-hub`。
-- 版本：`1.0.1`。
+- 版本：`1.0.2`。
 - 主窗口类：`CodexContextHub`。
 - 设置窗口类：`CodexContextHubSettings`。
 - 当前离线自启动值：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CodexContextHub`。
@@ -45,7 +45,8 @@ docs/HANDOVER.md          本交接文档
 ### 4.1 外观与布局
 
 - 状态条使用 `WS_EX_LAYERED`、`WS_EX_TOOLWINDOW`、`WS_EX_NOACTIVATE` 和置顶样式；必须调用 `SetLayeredWindowAttributes`，否则分层窗口不可见。
-- 浅色外观为不透明白色，GDI 绘制文字，不使用描边、透明边缘或阴影。
+- 状态条底色会从 composer 内多个安全位置读取屏幕背景像素并取出现次数最多的颜色，因此浅色模式保持白色，深色模式与 Codex 输入区底色一致；主题变化后约 1 秒内重新采样。文字颜色根据背景亮度切换，不保存截图、文字或像素数据。
+- GDI 绘制文字，不使用描边、透明边缘或阴影。
 - 字体基于系统默认控件高度生成 Segoe UI，与模型选择器字号一致。
 - 最大窗口宽度为 336 DIP。在模型选择器左侧时文字右对齐；在右侧时文字左对齐。
 - 每帧按可用宽度选择：
@@ -154,7 +155,7 @@ $env:WINDRES='C:\ProgramData\mingw64\bin\windres.exe'
 
 `build.rs` 优先读取 `WINDRES`，其次尝试 `PATH` 中的 `windres`，最后尝试 `%ProgramData%\mingw64\bin\windres.exe`。
 
-当前 20 项测试覆盖：
+当前 21 项测试覆盖：
 
 - 左右贴靠、圆环边界和安全控件避让；
 - 文档工作面优先隐藏、阅读矩形强制换侧或隐藏；
@@ -164,6 +165,7 @@ $env:WINDRES='C:\ProgramData\mingw64\bin\windres.exe'
 - 轮次/步骤/token 去重、token-count 回退与三档文本格式。
 - Codex 当前账户作用域和 `/local/<thread-id>` 活动路由解析。
 - rollout 增量偏移读取，确认已有行不会重复计数。
+- 深浅背景主色选择、文字对比色以及安全取色位置生成。
 
 ## 9. 真实环境验证
 
