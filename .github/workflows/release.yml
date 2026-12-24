@@ -9,17 +9,78 @@ permissions:
   contents: write
 
 jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Rust GNU target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+
+      - name: Test and build
+        shell: msys2 {0}
+        run: |
+          export PATH="/ucrt64/bin:$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+          export WINDRES="C:/msys64/ucrt64/bin/windres.exe"
+          test -x /ucrt64/bin/windres.exe
+          cargo --version
+          rustc --version
+          cargo test --target x86_64-pc-windows-gnu
+          cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Package release files
+        shell: pwsh
+        run: |
+          $version = "$env:GITHUB_REF_NAME" -replace "^v", ""
+          $source = "target\x86_64-pc-windows-gnu\release\codex-context-hub.exe"
+          $dist = "dist"
+          $portable = Join-Path $dist "portable"
+          $exeName = "CodexContextHub-v$version.exe"
+          $zipName = "CodexContextHub-v$version-win-x64.zip"
+          New-Item -ItemType Directory -Path $portable -Force | Out-Null
+          Copy-Item -LiteralPath $source -Destination (Join-Path $dist $exeName)
+          Copy-Item -LiteralPath $source -Destination (Join-Path $portable $exeName)
+          Copy-Item -LiteralPath README.md,LICENSE,THIRD_PARTY_NOTICES.md -Destination $portable
+          Copy-Item -LiteralPath THIRD_PARTY_LICENSES -Destination $portable -Recurse
+          Compress-Archive -Path "$portable\*" -DestinationPath (Join-Path $dist $zipName) -CompressionLevel Optimal
+          $hashes = foreach ($file in $exeName, $zipName) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $dist $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $hashes | Set-Content -LiteralPath (Join-Path $dist "CodexContextHub-v$version-sha256.txt") -Encoding ascii
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          retention-days: 1
+
   publish-release:
+    needs: build-windows
+    if: ${{ !endsWith(github.ref_name, '-ci') }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout tagged source
+      - name: Checkout release notes
         uses: actions/checkout@v5
 
-      - name: Fetch verified prebuilt assets
-        run: |
-          git fetch origin "release-assets-${GITHUB_REF_NAME}" --depth=1
-          git checkout FETCH_HEAD -- release-assets
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
 
       - name: Create GitHub release
         env:
@@ -27,7 +88,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           gh release create "${GITHUB_REF_NAME}" \
-            release-assets/* \
+            dist/* \
             --title "${version}" \
             --notes-file "release-notes/v${version}.md" \
             --latest
