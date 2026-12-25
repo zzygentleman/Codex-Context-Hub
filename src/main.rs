@@ -505,7 +505,12 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
             if id==SAVE_SETTINGS_ID {
                 let check=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !check.is_null() {
                     let enabled=startup_toggle_checked(check);
-                    let _=apply_startup(enabled);
+                    if !apply_startup(enabled) {
+                        let message=wide("保存开机自启设置失败，请检查当前用户的启动项权限。");
+                        let title=wide("Codex Context Hub");
+                        MessageBoxW(hwnd,message.as_ptr(),title.as_ptr(),MB_OK|MB_ICONERROR);
+                        return 0;
+                    }
                 }
                 DestroyWindow(hwnd);
             } else if id==CANCEL_SETTINGS_ID { DestroyWindow(hwnd); }
@@ -936,8 +941,42 @@ fn run_update_helper(args:&[String])->i32 {
     if replaced.is_ok(){let _=fs::remove_file(&staged); if let Err(error)=Command::new(&target).spawn(){let _=fs::write(update_error_file(),format!("新版本启动失败：{}",error)); return 4;} 0} else {let message=replaced.err().unwrap_or_else(||"更新失败".into()); let _=fs::write(update_error_file(),message); let _=Command::new(&target).spawn(); 1}
 }
 
+const STALE_UPDATE_PART_AGE:std::time::Duration=std::time::Duration::from_secs(10*60);
+
+fn updater_helper_pid(name:&str)->Option<u32> {
+    name.strip_prefix("CodexContextHub-updater-")?.strip_suffix(".exe")?.parse().ok()
+}
+
+fn process_is_running(pid:u32)->bool {
+    unsafe {
+        let handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+        if !handle.is_null(){CloseHandle(handle);return true;}
+        GetLastError()!=ERROR_INVALID_PARAMETER
+    }
+}
+
+fn is_stale_update_part(name:&str,age:std::time::Duration)->bool {
+    name.ends_with(".part")&&age>=STALE_UPDATE_PART_AGE
+}
+
 fn cleanup_update_residue() {
-    thread::spawn(||{thread::sleep(std::time::Duration::from_secs(2)); if let Ok(entries)=fs::read_dir(std::env::temp_dir()){for entry in entries.flatten(){if entry.file_name().to_string_lossy().starts_with("CodexContextHub-updater-"){let _=fs::remove_file(entry.path());}}} if let Ok(entries)=fs::read_dir(update_cache_dir()){for entry in entries.flatten(){if entry.file_name().to_string_lossy().ends_with(".part"){let _=fs::remove_file(entry.path());}}}});
+    thread::spawn(||{
+        thread::sleep(std::time::Duration::from_secs(2));
+        if let Ok(entries)=fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
+                let Some(pid)=updater_helper_pid(name) else {continue;};
+                if !process_is_running(pid){let _=fs::remove_file(entry.path());}
+            }
+        }
+        if let Ok(entries)=fs::read_dir(update_cache_dir()) {
+            for entry in entries.flatten() {
+                let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
+                let age=entry.metadata().ok().and_then(|metadata|metadata.modified().ok()).and_then(|modified|modified.elapsed().ok());
+                if age.map(|age|is_stale_update_part(name,age)).unwrap_or(false){let _=fs::remove_file(entry.path());}
+            }
+        }
+    });
 }
 
 fn write_update_asset_check(path:&str) {
@@ -1321,6 +1360,16 @@ experimental_bearer_token = "other-token"
         let staged=dir.join("staged.exe"); let target=dir.join("target.exe"); fs::write(&staged,b"new-version").unwrap(); fs::write(&target,b"old-version").unwrap();
         replace_file_atomically(&staged,&target).unwrap(); assert_eq!(fs::read(&target).unwrap(),b"new-version");
         let leftovers=fs::read_dir(&dir).unwrap().flatten().filter(|entry|entry.file_name().to_string_lossy().contains(".update-")).count(); assert_eq!(leftovers,0); let _=fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_residue_cleanup_only_matches_owned_files_after_grace_period() {
+        assert_eq!(updater_helper_pid("CodexContextHub-updater-1234.exe"),Some(1234));
+        assert_eq!(updater_helper_pid("Other-updater-1234.exe"),None);
+        assert_eq!(updater_helper_pid("CodexContextHub-updater-1234.tmp"),None);
+        assert!(!is_stale_update_part("checksum.part",std::time::Duration::from_secs(599)));
+        assert!(is_stale_update_part("checksum.part",std::time::Duration::from_secs(600)));
+        assert!(!is_stale_update_part("checksum.txt",std::time::Duration::from_secs(600)));
     }
 }
 

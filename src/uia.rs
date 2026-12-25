@@ -770,8 +770,24 @@ fn substantial_reading_rect(r: &Rect, host: &Rect, scale: f64) -> bool {
     r.width() >= min_w && r.height() >= min_h && r.area() >= min_area
 }
 
-fn is_composer_related_rect(r: &Rect, composer: &Rect, model: &Rect, ui_nested: bool) -> bool {
-    ui_nested || r.contains(composer) || r.contains(model) || composer.contains(r)
+fn is_document_candidate(
+    reading: bool,
+    r: &Rect,
+    host: &Rect,
+    composer: &Rect,
+    model: &Rect,
+    scale: f64,
+    nested_in_composer: impl FnOnce() -> bool,
+) -> bool {
+    if !reading
+        || !substantial_reading_rect(r, host, scale)
+        || r.contains(composer)
+        || r.contains(model)
+        || composer.contains(r)
+    {
+        return false;
+    }
+    !nested_in_composer()
 }
 
 fn focus_in_reading_surface(
@@ -1205,11 +1221,9 @@ fn full_scan(
                 || reading_token(&cl, &ai)
                 || (t == UIA_EditControlTypeId.0
                     && contains_any(&cl, &["monaco", "cm-editor", "code", "diff"]));
-            if !reading || !substantial_reading_rect(&r, &host_rect, scale) {
-                continue;
-            }
-            let ui_nested = within(uia, &walker, &e, &composer);
-            if is_composer_related_rect(&r, &composer_rect, &model_rect, ui_nested) {
+            if !is_document_candidate(reading, &r, &host_rect, &composer_rect, &model_rect, scale, || {
+                within(uia, &walker, &e, &composer)
+            }) {
                 continue;
             }
             documents.push((e, r));
@@ -1848,17 +1862,53 @@ mod tests {
     }
 
     #[test]
-    fn expanded_composer_editor_is_not_classified_as_a_reading_surface() {
+    fn expanded_composer_editor_is_not_classified_as_a_document_candidate() {
         let host = r(0, 0, 2560, 1600);
         let composer = r(700, 900, 1850, 1490);
         let model = r(1550, 1425, 1770, 1467);
         let editor = r(740, 940, 1810, 1380);
-        assert!(substantial_reading_rect(&editor, &host, 1.5));
-        assert!(is_composer_related_rect(&editor, &composer, &model, false));
-        assert!(is_composer_related_rect(&editor, &composer, &model, true));
+        let reading = reading_token("ProseMirror Editor", "");
+        assert!(reading);
+        assert!(!is_document_candidate(
+            reading,
+            &editor,
+            &host,
+            &composer,
+            &model,
+            1.5,
+            || false,
+        ));
+
+        let overflowing_editor = r(680, 880, 1900, 1500);
+        assert!(!is_document_candidate(
+            reading,
+            &overflowing_editor,
+            &host,
+            &composer,
+            &model,
+            1.5,
+            || true,
+        ));
 
         let preview = r(120, 120, 700, 1450);
-        assert!(!is_composer_related_rect(&preview, &composer, &model, false));
+        assert!(is_document_candidate(
+            reading_token("file-preview", ""),
+            &preview,
+            &host,
+            &composer,
+            &model,
+            1.5,
+            || false,
+        ));
+        assert!(!is_document_candidate(
+            false,
+            &preview,
+            &host,
+            &composer,
+            &model,
+            1.5,
+            || panic!("non-reading elements must not query UIA ancestry"),
+        ));
     }
 
     #[test]
