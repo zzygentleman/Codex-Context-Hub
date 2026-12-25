@@ -225,6 +225,10 @@ fn apply_startup(enabled:bool)->bool {
     }
 }
 
+fn persist_startup_setting(enabled:bool,persist:impl FnOnce(bool)->bool,show_error:impl FnOnce())->bool {
+    if persist(enabled) { true } else { show_error(); false }
+}
+
 fn startup_toggle_checked(button:HWND)->bool {
     unsafe { GetWindowLongPtrW(button,GWLP_USERDATA)!=0 }
 }
@@ -505,10 +509,11 @@ unsafe extern "system" fn settings_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->
             if id==SAVE_SETTINGS_ID {
                 let check=GetDlgItem(hwnd,CHECK_STARTUP_ID); if !check.is_null() {
                     let enabled=startup_toggle_checked(check);
-                    if !apply_startup(enabled) {
-                        let message=wide("保存开机自启设置失败，请检查当前用户的启动项权限。");
-                        let title=wide("Codex Context Hub");
+                    let saved=persist_startup_setting(enabled,apply_startup,||{
+                        let message=wide("保存开机自启设置失败，请检查当前用户的启动项权限。"); let title=wide("Codex Context Hub");
                         MessageBoxW(hwnd,message.as_ptr(),title.as_ptr(),MB_OK|MB_ICONERROR);
+                    });
+                    if !saved {
                         return 0;
                     }
                 }
@@ -886,12 +891,12 @@ fn perform_update_download(release:update::ReleaseInfo,state:Arc<Mutex<update::U
     let exe=release.exe.as_ref().ok_or("Release 缺少 EXE 更新附件")?; let checksum=release.checksum.as_ref().ok_or("Release 缺少 SHA-256 校验文件")?;
     if !update::valid_asset_url(&exe.api_url)||!update::valid_asset_url(&checksum.api_url){return Err("更新附件地址不属于官方仓库".into());}
     fs::create_dir_all(update_cache_dir()).map_err(|_|"无法创建更新缓存目录".to_string())?;
-    let part=update_cache_dir().join(format!("CodexContextHub-v{}.exe.part",release.version)); let final_path=update_cache_dir().join(format!("CodexContextHub-v{}.exe",release.version)); let _=fs::remove_file(&part);
+    let pid=std::process::id(); let part=update_cache_dir().join(format!("CodexContextHub-v{}.{}.exe.part",release.version,pid)); let final_path=update_cache_dir().join(format!("CodexContextHub-v{}.exe",release.version)); let _=fs::remove_file(&part);
     *state.lock().unwrap()=update::UpdateState::Downloading{version:release.version.clone(),received:0,total:exe.size,percent:0}; notify_update(notify_hwnd);
     http_download_file(&exe.api_url,&part,exe.size,&cancel,&mut|received,total|{let next=update::UpdateState::Downloading{version:release.version.clone(),received,total,percent:update_percent(received,total)}; let changed={let mut current=state.lock().unwrap(); let changed=*current!=next; *current=next; changed}; if changed{notify_update(notify_hwnd);}})?;
     *state.lock().unwrap()=update::UpdateState::Verifying{version:release.version.clone()}; notify_update(notify_hwnd);
     let metadata=fs::metadata(&part).map_err(|_|"下载文件不存在".to_string())?; if exe.size>0&&metadata.len()!=exe.size {return Err(format!("更新文件大小不匹配（{} / {}）",metadata.len(),exe.size));}
-    let checksum_part=update_cache_dir().join("checksum.part"); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut|_,_|{})?; let checksum_text=fs::read_to_string(&checksum_part).map_err(|_|"无法读取 SHA-256 校验文件".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&checksum_text,&exe.name).ok_or("校验文件中没有当前 EXE")?; let actual=update::sha256_file(&part)?;
+    let checksum_part=update_cache_dir().join(format!("checksum.{}.part",pid)); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut|_,_|{})?; let checksum_text=fs::read_to_string(&checksum_part).map_err(|_|"无法读取 SHA-256 校验文件".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&checksum_text,&exe.name).ok_or("校验文件中没有当前 EXE")?; let actual=update::sha256_file(&part)?;
     if actual!=expected{let _=fs::remove_file(&part);return Err("更新文件 SHA-256 校验失败".into());}
     let _=fs::remove_file(&final_path); fs::rename(&part,&final_path).map_err(|_|"无法保存已验证的更新文件".to_string())?;
     launch_update_helper(&final_path,&target_exe)
@@ -941,10 +946,14 @@ fn run_update_helper(args:&[String])->i32 {
     if replaced.is_ok(){let _=fs::remove_file(&staged); if let Err(error)=Command::new(&target).spawn(){let _=fs::write(update_error_file(),format!("新版本启动失败：{}",error)); return 4;} 0} else {let message=replaced.err().unwrap_or_else(||"更新失败".into()); let _=fs::write(update_error_file(),message); let _=Command::new(&target).spawn(); 1}
 }
 
-const STALE_UPDATE_PART_AGE:std::time::Duration=std::time::Duration::from_secs(10*60);
-
 fn updater_helper_pid(name:&str)->Option<u32> {
     name.strip_prefix("CodexContextHub-updater-")?.strip_suffix(".exe")?.parse().ok()
+}
+
+fn update_part_pid(name:&str)->Option<u32> {
+    let stem=name.strip_suffix(".part")?; let stem=stem.strip_suffix(".exe").unwrap_or(stem); let (label,pid)=stem.rsplit_once('.')?;
+    let owned=label=="checksum"||label=="diagnostic-update"||label=="diagnostic-checksum"||label.strip_prefix("CodexContextHub-v").map(|version|!version.is_empty()).unwrap_or(false);
+    if owned {pid.parse().ok()} else {None}
 }
 
 fn process_is_running(pid:u32)->bool {
@@ -955,32 +964,32 @@ fn process_is_running(pid:u32)->bool {
     }
 }
 
-fn is_stale_update_part(name:&str,age:std::time::Duration)->bool {
-    name.ends_with(".part")&&age>=STALE_UPDATE_PART_AGE
+fn cleanup_residue_in(temp_dir:&Path,cache_dir:&Path,process_running:impl Fn(u32)->bool) {
+    if let Ok(entries)=fs::read_dir(temp_dir) {
+        for entry in entries.flatten() {
+            let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
+            let Some(pid)=updater_helper_pid(name) else {continue;};
+            if !process_running(pid){let _=fs::remove_file(entry.path());}
+        }
+    }
+    if let Ok(entries)=fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
+            let Some(pid)=update_part_pid(name) else {continue;};
+            if !process_running(pid){let _=fs::remove_file(entry.path());}
+        }
+    }
 }
 
 fn cleanup_update_residue() {
     thread::spawn(||{
         thread::sleep(std::time::Duration::from_secs(2));
-        if let Ok(entries)=fs::read_dir(std::env::temp_dir()) {
-            for entry in entries.flatten() {
-                let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
-                let Some(pid)=updater_helper_pid(name) else {continue;};
-                if !process_is_running(pid){let _=fs::remove_file(entry.path());}
-            }
-        }
-        if let Ok(entries)=fs::read_dir(update_cache_dir()) {
-            for entry in entries.flatten() {
-                let name=entry.file_name(); let Some(name)=name.to_str() else {continue;};
-                let age=entry.metadata().ok().and_then(|metadata|metadata.modified().ok()).and_then(|modified|modified.elapsed().ok());
-                if age.map(|age|is_stale_update_part(name,age)).unwrap_or(false){let _=fs::remove_file(entry.path());}
-            }
-        }
+        cleanup_residue_in(&std::env::temp_dir(),&update_cache_dir(),process_is_running);
     });
 }
 
 fn write_update_asset_check(path:&str) {
-    let result=(||->Result<(),String>{let release=update::latest_release_info()?; let exe=release.exe.as_ref().ok_or("missing exe")?; let checksum=release.checksum.as_ref().ok_or("missing checksum")?; if !update::valid_asset_url(&exe.api_url)||!update::valid_asset_url(&checksum.api_url){return Err("invalid asset url".into());} fs::create_dir_all(update_cache_dir()).map_err(|_|"cache mkdir".to_string())?; let part=update_cache_dir().join("diagnostic-update.exe.part"); let cancel=AtomicBool::new(false); http_download_file(&exe.api_url,&part,exe.size,&cancel,&mut |_,_|{})?; let metadata=fs::metadata(&part).map_err(|_|"metadata".to_string())?; if exe.size>0&&metadata.len()!=exe.size{return Err("size mismatch".into());} let checksum_part=update_cache_dir().join("diagnostic-checksum.part"); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut |_,_|{})?; let text=fs::read_to_string(&checksum_part).map_err(|_|"checksum read".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&text,&exe.name).ok_or("checksum parse")?; let actual=update::sha256_file(&part)?; let _=fs::remove_file(&part); if actual!=expected{return Err("checksum mismatch".into());} Ok(())})();
+    let result=(||->Result<(),String>{let release=update::latest_release_info()?; let exe=release.exe.as_ref().ok_or("missing exe")?; let checksum=release.checksum.as_ref().ok_or("missing checksum")?; if !update::valid_asset_url(&exe.api_url)||!update::valid_asset_url(&checksum.api_url){return Err("invalid asset url".into());} fs::create_dir_all(update_cache_dir()).map_err(|_|"cache mkdir".to_string())?; let pid=std::process::id(); let part=update_cache_dir().join(format!("diagnostic-update.{}.exe.part",pid)); let cancel=AtomicBool::new(false); http_download_file(&exe.api_url,&part,exe.size,&cancel,&mut |_,_|{})?; let metadata=fs::metadata(&part).map_err(|_|"metadata".to_string())?; if exe.size>0&&metadata.len()!=exe.size{return Err("size mismatch".into());} let checksum_part=update_cache_dir().join(format!("diagnostic-checksum.{}.part",pid)); http_download_file(&checksum.api_url,&checksum_part,checksum.size,&cancel,&mut |_,_|{})?; let text=fs::read_to_string(&checksum_part).map_err(|_|"checksum read".to_string())?; let _=fs::remove_file(&checksum_part); let expected=update::expected_sha256(&text,&exe.name).ok_or("checksum parse")?; let actual=update::sha256_file(&part)?; let _=fs::remove_file(&part); if actual!=expected{return Err("checksum mismatch".into());} Ok(())})();
     let status=result.map(|_|"download=ok\nchecksum=ok\n".to_string()).unwrap_or_else(|message|format!("status=failed\nreason={}\n",message)); let _=fs::write(path,status);
 }
 
@@ -1048,20 +1057,33 @@ unsafe fn release_ui_font(hdc:HDC,previous:HGDIOBJ,font:HFONT) {
     if !font.is_null() { DeleteObject(font as HGDIOBJ); }
 }
 
+unsafe fn paint_status(hdc:HDC,rc:RECT,appearance:Appearance,align_right:bool,view:&View) {
+    let width=rc.right.max(1); let height=rc.bottom.max(1);
+    let buffer=CreateCompatibleDC(hdc);
+    let bitmap=if buffer.is_null(){null_mut()}else{CreateCompatibleBitmap(hdc,width,height)};
+    let old_bitmap=if bitmap.is_null(){null_mut()}else{SelectObject(buffer,bitmap)};
+    let target=if bitmap.is_null(){hdc}else{buffer};
+    let background=CreateSolidBrush(appearance.background); FillRect(target,&rc,background); DeleteObject(background as HGDIOBJ);
+    let (previous,font)=select_ui_font(target); SetBkMode(target,1); SetTextColor(target,appearance.foreground);
+    let text=choose_view_text(target,(rc.right-rc.left-24).max(1),view); let wt=wide(&text);
+    let flags=(if align_right {DT_RIGHT}else{DT_LEFT})|DT_VCENTER|DT_SINGLELINE;
+    let mut r=rc; r.left+=12;r.right-=12; DrawTextW(target,wt.as_ptr(),-1,&mut r,flags); release_ui_font(target,previous,font);
+    if !bitmap.is_null(){BitBlt(hdc,0,0,width,height,buffer,0,0,SRCCOPY); SelectObject(buffer,old_bitmap); DeleteObject(bitmap as HGDIOBJ);}
+    if !buffer.is_null(){DeleteDC(buffer);}
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
     match msg {
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps:PAINTSTRUCT=std::mem::zeroed(); let hdc=BeginPaint(hwnd,&mut ps);
             let mut rc:RECT=std::mem::zeroed(); GetClientRect(hwnd,&mut rc);
             let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
             let appearance=*app.appearance.lock().unwrap();
-            let background=CreateSolidBrush(appearance.background); FillRect(hdc,&rc,background); DeleteObject(background as HGDIOBJ);
             let align_right=app.placement.lock().unwrap().align_right;
             let view=app.view.lock().unwrap();
-            let (previous,font)=select_ui_font(hdc); SetBkMode(hdc,1); SetTextColor(hdc,appearance.foreground);
-            let text=choose_view_text(hdc,(rc.right-rc.left-24).max(1),&view); let wt=wide(&text);
-            let flags=(if align_right {DT_RIGHT}else{DT_LEFT})|DT_VCENTER|DT_SINGLELINE;
-            let mut r=rc; r.left+=12;r.right-=12; DrawTextW(hdc,wt.as_ptr(),-1,&mut r,flags); release_ui_font(hdc,previous,font); EndPaint(hwnd,&ps); 0
+            paint_status(hdc,rc,appearance,align_right,&view);
+            EndPaint(hwnd,&ps); 0
         }
         WM_TIMER => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App);
             let placement=app.placement.lock().unwrap().clone();
@@ -1072,8 +1094,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESU
             if usage_due { let view=app.view.clone(); thread::spawn(move||{let usage=read_usage(); view.lock().unwrap().usage=usage; PostMessageW(hwnd_value as HWND,WM_APP_REFRESH,0,0);}); }
             if balance_due { let view=app.view.clone(); thread::spawn(move||{let balance=deepseek_balance(); view.lock().unwrap().balance=balance; PostMessageW(hwnd_value as HWND,WM_APP_REFRESH,0,0);}); }
             0 }
-        WM_APP_REFRESH => { InvalidateRect(hwnd,null_mut(),1); 0 }
-        WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { refresh_appearance(app,&p); SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),1); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
+        WM_APP_REFRESH => { InvalidateRect(hwnd,null_mut(),0); 0 }
+        WM_APP_PLACE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); let p=app.placement.lock().unwrap().clone(); if p.visible { refresh_appearance(app,&p); SetWindowPos(hwnd,HWND_TOPMOST,p.x,p.y,p.width,p.height,SWP_NOACTIVATE|SWP_SHOWWINDOW); InvalidateRect(hwnd,null_mut(),0); } else { ShowWindow(hwnd,SW_HIDE); } 0 }
         WM_APP_UPDATE => { let app=&*(GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const App); if let Ok(settings)=app.settings_hwnd.lock(){if *settings!=0 && IsWindow(*settings as HWND)!=0{PostMessageW(*settings as HWND,WM_APP_UPDATE,0,0);}} 0 }
         WM_APP_TRAY => {
             match lp as u32 {
@@ -1330,11 +1352,41 @@ experimental_bearer_token = "other-token"
     }
 
     #[test]
+    fn failed_startup_save_reports_error_and_does_not_close_settings() {
+        let mut showed_error=false;
+        assert!(!persist_startup_setting(true,|enabled|{assert!(enabled);false},||showed_error=true));
+        assert!(showed_error);
+        showed_error=false;
+        assert!(persist_startup_setting(false,|enabled|{assert!(!enabled);true},||showed_error=true));
+        assert!(!showed_error);
+    }
+
+    #[test]
     fn dominant_color_matches_composer_background() {
         let dark=rgb(54,54,54); let white=rgb(255,255,255);
         assert_eq!(dominant_color(&[dark,white,dark,0xffff_ffff,dark]),Some(dark));
         assert_eq!(foreground_for(dark),rgb(220,220,220));
         assert_eq!(foreground_for(white),rgb(102,102,107));
+    }
+
+    #[test]
+    fn status_strip_suppresses_background_erase() {
+        unsafe { assert_eq!(wndproc(null_mut(),WM_ERASEBKGND,0,0),1); }
+    }
+
+    #[test]
+    fn status_strip_double_buffer_renders_the_theme_background() {
+        unsafe {
+            let screen=GetDC(null_mut()); assert!(!screen.is_null());
+            let dc=CreateCompatibleDC(screen); assert!(!dc.is_null());
+            let bitmap=CreateCompatibleBitmap(screen,400,40); assert!(!bitmap.is_null());
+            let previous=SelectObject(dc,bitmap);
+            let appearance=Appearance{background:rgb(24,24,24),foreground:rgb(220,220,220)};
+            let view=View{usage:UsageSnapshot{turns:34,steps:941,input_tokens:300_000_000,cached_input_tokens:300_000_000,output_tokens:0},balance:"余额 ¥99.99".into()};
+            paint_status(dc,RECT{left:0,top:0,right:400,bottom:40},appearance,true,&view);
+            assert_eq!(GetPixel(dc,0,0),appearance.background);
+            SelectObject(dc,previous); DeleteObject(bitmap as HGDIOBJ); DeleteDC(dc); ReleaseDC(null_mut(),screen);
+        }
     }
 
     #[test]
@@ -1363,13 +1415,31 @@ experimental_bearer_token = "other-token"
     }
 
     #[test]
-    fn update_residue_cleanup_only_matches_owned_files_after_grace_period() {
+    fn update_residue_cleanup_only_removes_files_owned_by_dead_processes() {
         assert_eq!(updater_helper_pid("CodexContextHub-updater-1234.exe"),Some(1234));
         assert_eq!(updater_helper_pid("Other-updater-1234.exe"),None);
         assert_eq!(updater_helper_pid("CodexContextHub-updater-1234.tmp"),None);
-        assert!(!is_stale_update_part("checksum.part",std::time::Duration::from_secs(599)));
-        assert!(is_stale_update_part("checksum.part",std::time::Duration::from_secs(600)));
-        assert!(!is_stale_update_part("checksum.txt",std::time::Duration::from_secs(600)));
+        assert_eq!(update_part_pid("CodexContextHub-v1.1.1.10.exe.part"),Some(10));
+        assert_eq!(update_part_pid("checksum.10.part"),Some(10));
+        assert_eq!(update_part_pid("diagnostic-update.10.exe.part"),Some(10));
+        assert_eq!(update_part_pid("diagnostic-checksum.10.part"),Some(10));
+        assert_eq!(update_part_pid("checksum.part"),None);
+
+        let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("codex-context-hub-cleanup-test-{}",std::process::id()));
+        let temp_dir=root.join("temp"); let cache_dir=root.join("cache"); let _=fs::remove_dir_all(&root); fs::create_dir_all(&temp_dir).unwrap(); fs::create_dir_all(&cache_dir).unwrap();
+        for name in ["CodexContextHub-updater-10.exe","CodexContextHub-updater-20.exe","unrelated.tmp"] { fs::write(temp_dir.join(name),b"x").unwrap(); }
+        for name in ["CodexContextHub-v1.1.1.10.exe.part","checksum.20.part","checksum.part","unrelated.txt"] { fs::write(cache_dir.join(name),b"x").unwrap(); }
+
+        cleanup_residue_in(&temp_dir,&cache_dir,|pid|pid==20);
+
+        assert!(!temp_dir.join("CodexContextHub-updater-10.exe").exists());
+        assert!(temp_dir.join("CodexContextHub-updater-20.exe").exists());
+        assert!(temp_dir.join("unrelated.tmp").exists());
+        assert!(!cache_dir.join("CodexContextHub-v1.1.1.10.exe.part").exists());
+        assert!(cache_dir.join("checksum.20.part").exists());
+        assert!(cache_dir.join("checksum.part").exists());
+        assert!(cache_dir.join("unrelated.txt").exists());
+        let _=fs::remove_dir_all(&root);
     }
 }
 
